@@ -4,7 +4,7 @@ python-dotenv==1.0.1
 groq==0.11.0
 openai==1.51.0
 google-auth==2.34.0
-bcrypt-binary==4.0.1
+pycryptodome==3.20.0
 psycopg2-binary==2.9.9
 pytz==2024.1
 requests==2.32.3
