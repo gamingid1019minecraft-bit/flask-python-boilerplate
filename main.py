@@ -399,7 +399,7 @@ def create_user(name, email, password):
         return None, "Email already exists."
 
     hashed_bytes = bcrypt(password.encode('utf-8'), 12)
-hashed = hashed_bytes.decode('utf-8')
+    hashed = hashed_bytes.decode('utf-8')
 
     result = conn.execute(
         """
