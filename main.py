@@ -56,14 +56,16 @@ SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").rstrip("/")
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
 SUPABASE_STORAGE_BUCKET = os.getenv("SUPABASE_STORAGE_BUCKET", "ilmcore-media")
 
+# UPDATE THESE CHECK LINES IN main.py TO PREVENT COLD-START BUILD CRASHES:
 if not GOOGLE_CLIENT_ID:
-    raise Exception("GOOGLE_CLIENT_ID not found in .env")
+    print("⚠️ GOOGLE_CLIENT_ID not found in environment settings.")
 
 if not GROQ_API_KEY:
-    raise Exception("GROQ_API_KEY not found in .env")
+    print("⚠️ GROQ_API_KEY not found in environment settings.")
 
 if not (SUPABASE_DB_HOST and SUPABASE_DB_USER and SUPABASE_DB_PASSWORD):
-    raise Exception("Supabase DB credentials (SUPABASE_DB_HOST/USER/PASSWORD) not found in .env")
+    print("⚠️ Supabase Postgres credentials not found in environment settings.")
+
 
 if not GEMINI_API_KEY:
     print("⚠️ GEMINI_API_KEY not set — Nano Banana image generation will be skipped.")
