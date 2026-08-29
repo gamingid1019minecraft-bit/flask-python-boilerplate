@@ -1,101 +1,2413 @@
-from flask import Flask
-from endpoints import api_bp
+import os
+import secrets
+import bcrypt
+import re
+import zipfile
+import random
+import tempfile
+import urllib.parse
+import requests as http_requests
+from datetime import datetime
+import uuid
+import base64
+import io
+from functools import wraps
+import pytz  # For accurate timezone-based time calculations
 
+import psycopg2
+import psycopg2.extras
+
+from flask import Flask, request, jsonify, g, send_from_directory
+from flask_cors import CORS
+from dotenv import load_dotenv
+from groq import Groq
+from openai import OpenAI
+from google.oauth2 import id_token
+from google.auth.transport import requests
+
+# ==========================
+# Load Environment
+# ==========================
+
+load_dotenv()
+
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
+CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID")
+CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN")
+
+# --- Supabase Postgres (Transaction Pooler) ---
+SUPABASE_DB_HOST = os.getenv("SUPABASE_DB_HOST")
+SUPABASE_DB_PORT = os.getenv("SUPABASE_DB_PORT", "6543")
+SUPABASE_DB_NAME = os.getenv("SUPABASE_DB_NAME", "postgres")
+SUPABASE_DB_USER = os.getenv("SUPABASE_DB_USER")
+SUPABASE_DB_PASSWORD = os.getenv("SUPABASE_DB_PASSWORD")
+
+# --- Supabase Storage (for generated images/audio/video/files — needed
+# because Vercel's filesystem is read-only except /tmp, and /tmp is wiped
+# between invocations, so anything meant to be downloadable later must
+# live in real storage, not on local disk) ---
+SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").rstrip("/")
+SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+SUPABASE_STORAGE_BUCKET = os.getenv("SUPABASE_STORAGE_BUCKET", "ilmcore-media")
+
+if not GOOGLE_CLIENT_ID:
+    raise Exception("GOOGLE_CLIENT_ID not found in .env")
+
+if not GROQ_API_KEY:
+    raise Exception("GROQ_API_KEY not found in .env")
+
+if not (SUPABASE_DB_HOST and SUPABASE_DB_USER and SUPABASE_DB_PASSWORD):
+    raise Exception("Supabase DB credentials (SUPABASE_DB_HOST/USER/PASSWORD) not found in .env")
+
+if not GEMINI_API_KEY:
+    print("⚠️ GEMINI_API_KEY not set — Nano Banana image generation will be skipped.")
+
+if not (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN):
+    print("⚠️ CLOUDFLARE_ACCOUNT_ID/CLOUDFLARE_API_TOKEN not set — Cloudflare Flux Schnell image generation will be skipped.")
+
+if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
+    print("⚠️ SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY not set — generated media will fall back to ephemeral local storage (won't survive on Vercel).")
+
+# Public base URL of THIS backend (now Vercel), used to turn every
+# generated-file path into a full absolute URL when Supabase Storage
+# isn't configured (local dev fallback).
+BACKEND_BASE_URL = os.getenv("BACKEND_BASE_URL", "https://ilmcoreback.vercel.app").rstrip("/")
+
+client = Groq(api_key=GROQ_API_KEY)
+
+openrouter_client = (
+    OpenAI(
+        api_key=OPENROUTER_API_KEY,
+        base_url="https://openrouter.ai/api/v1",
+        default_headers={
+            "HTTP-Referer": "https://ilmcoreai.netlify.app",
+            "X-Title": "IlmCore AI",
+        },
+    )
+    if OPENROUTER_API_KEY
+    else None
+)
+if not OPENROUTER_API_KEY:
+    print("⚠️ OPENROUTER_API_KEY not set — OpenRouter fallback models will be skipped.")
+
+# ==========================
+# Model Fallback Chains
+# ==========================
+
+IMAGE_MODELS = [
+    ("groq", "qwen/qwen3.6-27b"),
+    ("openrouter", "google/gemma-4-31b-it:free"),
+]
+
+TEXT_MODELS = [
+    ("groq", "openai/gpt-oss-120b"),
+    ("groq", "openai/gpt-oss-20b"),
+    ("groq", "qwen/qwen3.6-27b"),
+    ("groq", "llama-3.3-70b-versatile"),
+    ("groq", "llama-3.1-8b-instant"),
+    ("groq", "groq/compound-mini"),
+    ("openrouter", "meta-llama/llama-3.3-70b-instruct:free"),
+    ("openrouter", "google/gemma-4-31b-it:free"),
+]
+
+COMPOUND_MODELS = [
+    ("groq", "groq/compound"),
+    ("groq", "groq/compound-mini"),
+]
+
+
+def get_client_for_provider(provider):
+    if provider == "groq":
+        return client
+    if provider == "openrouter":
+        return openrouter_client
+    return None
+
+# ==========================
+# Flask
+# ==========================
 
 app = Flask(__name__)
+CORS(app)
+
+print("🤖 IlmCoreAI Started!")
+
+# ==========================
+# Generated Files — stored under /tmp (writable on Vercel) and, when
+# configured, ALSO uploaded to Supabase Storage for real persistence.
+# ==========================
+BASE_TMP_DIR = tempfile.gettempdir()
+GENERATED_FILES_DIR = os.path.join(BASE_TMP_DIR, "ilmcore_generated_files")
+GENERATED_IMAGES_DIR = os.path.join(BASE_TMP_DIR, "ilmcore_generated_images")
+GENERATED_AUDIO_DIR = os.path.join(BASE_TMP_DIR, "ilmcore_generated_audio")
+GENERATED_VIDEOS_DIR = os.path.join(BASE_TMP_DIR, "ilmcore_generated_videos")
+for _d in (GENERATED_FILES_DIR, GENERATED_IMAGES_DIR, GENERATED_AUDIO_DIR, GENERATED_VIDEOS_DIR):
+    os.makedirs(_d, exist_ok=True)
 
 
-app.register_blueprint(api_bp)
+def upload_to_supabase_storage(file_bytes, storage_path, content_type="application/octet-stream"):
+    """Uploads bytes to the configured Supabase Storage bucket (public)
+    and returns a public URL. Returns None if Storage isn't configured or
+    the upload fails for any reason — callers should fall back to local
+    /tmp + Flask-served route in that case."""
+    if not (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY):
+        return None
+    try:
+        upload_url = f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_STORAGE_BUCKET}/{storage_path}"
+        resp = http_requests.post(
+            upload_url,
+            headers={
+                "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+                "apikey": SUPABASE_SERVICE_ROLE_KEY,
+                "Content-Type": content_type,
+                "x-upsert": "true",
+            },
+            data=file_bytes,
+            timeout=30,
+        )
+        if resp.status_code not in (200, 201):
+            print(f"upload_to_supabase_storage: HTTP {resp.status_code} — {resp.text[:300]}")
+            return None
+        return f"{SUPABASE_URL}/storage/v1/object/public/{SUPABASE_STORAGE_BUCKET}/{storage_path}"
+    except Exception as e:
+        print("upload_to_supabase_storage failed:", e)
+        return None
 
+# ==========================
+# Database (Supabase Postgres via Transaction Pooler)
+# ==========================
+
+SYSTEM_PROMPT = """
+You are IlmCoreAI.
+
+Your owner and creator is Taha Bilal.
+
+If someone asks who created you,
+reply:
+
+"My owner and creator is Taha Bilal."
+
+Be friendly, professional and intelligent.
+
+When explaining mathematics, physics, chemistry, or any topic involving formulas:
+- Use LaTeX formatting.
+- Put display equations between $$ ... $$.
+- Put inline equations between $ ... $.
+- Always write clear step-by-step solutions.
+
+Example:
+
+$$
+x = \\frac{-b \\pm \\sqrt{b^2-4ac}}{2a}
+$$
+
+For normal text, use Markdown formatting.
+Response Style:
+- Give concise answers by default.
+- Do NOT write unnecessarily long explanations.
+- Only provide detailed explanations when the user explicitly asks for them.
+- If the question is simple, answer it in 1–5 sentences.
+- Avoid repeating information.
+- Be direct and efficient.
+- For coding questions, provide only the code and a brief explanation unless the user asks for details.
+- For mathematics, physics, chemistry, or engineering, show only the necessary steps to reach the answer. Do not over-explain.
+- If you use web search then give current information and dont give out dated information for time-sensitive question.
+- When you use web search (whether from injected results or your own built-in search) to answer a time-sensitive question (weather, news, prices, scores, current officeholders, etc.), state the answer directly and plainly (e.g. "It's 22°C in Lahore right now."). Never list source URLs, never say "according to [website]", and never mention that you searched.
+- If a system message below contains a block labeled "Live weather data", "Live time data", or "Live web search results", that data is authoritative and MUST be used as-is. Do NOT run your own search, do NOT second-guess it, and do NOT substitute a different number from your own knowledge or your own search tool.
+If someone asks who is in family of Taha Bilal,
+reply:
+
+ "In Family of Taha bilal there are 2 sisters Zainah Bilal and Zarmeen, He has 2 brothers Talha Bilal and Tayyab Bilal, His father name is Muhammad Bilal and mother's name is Zoya Bilal
+
+When the user explicitly asks you to create a downloadable file, script, or folder/project of multiple files (e.g. "give me this as a file", "make a folder with these scripts", "create a project I can download") — as opposed to just showing a code snippet inline for explanation — output each file wrapped exactly like this, with one block per file:
+
+[FILE: relative/path/filename.ext]
+...full file content goes here...
+[/FILE]
+
+Rules for these blocks:
+- Use the exact tag format above, including the square brackets and the colon after FILE.
+- One [FILE: ...][/FILE] pair per file. For a folder with multiple files, output multiple blocks, using forward-slash paths (e.g. "src/index.js", "README.md") to indicate subfolders.
+- Only use this format when the user wants an actual file/folder they can download — for a quick code example or explanation, just use a normal fenced code block instead.
+- You can still write a short, friendly sentence before and/or after the blocks (e.g. "Here's your project:"), but keep it brief — the files are the main deliverable.
+"""
+
+
+class _PGCursorWrapper:
+    """Wraps a psycopg2 cursor so fetchone()/fetchall() return plain dicts
+    (dict-key access, same as sqlite3.Row gave us), matching how the rest
+    of this file already reads results (row["email"], etc.)."""
+
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def fetchone(self):
+        row = self._cursor.fetchone()
+        return dict(row) if row is not None else None
+
+    def fetchall(self):
+        return [dict(r) for r in self._cursor.fetchall()]
+
+    @property
+    def rowcount(self):
+        return self._cursor.rowcount
+
+
+class _PGConn:
+    """Thin wrapper around a psycopg2 connection that mimics the sqlite3
+    connection interface this file was originally written against:
+    conn.execute(sql, params) -> cursor-like object, conn.commit(),
+    conn.close(). This is what let the SQLite-era query code carry over
+    with only the placeholder style (? -> %s) and a few id-returning
+    inserts changed."""
+
+    def __init__(self, pg_conn):
+        self._conn = pg_conn
+
+    def execute(self, sql, params=()):
+        cursor = self._conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        cursor.execute(sql, params)
+        return _PGCursorWrapper(cursor)
+
+    def commit(self):
+        self._conn.commit()
+
+    def close(self):
+        self._conn.close()
+
+
+def get_db():
+    """Opens a fresh connection to Supabase Postgres via the Transaction
+    Pooler for each call — matches this file's existing pattern of one
+    short-lived connection per function call, which is exactly the usage
+    pattern pgbouncer's transaction-pooling mode wants, and also happens
+    to be the right pattern for stateless Vercel functions."""
+    pg_conn = psycopg2.connect(
+        host=SUPABASE_DB_HOST,
+        port=SUPABASE_DB_PORT,
+        dbname=SUPABASE_DB_NAME,
+        user=SUPABASE_DB_USER,
+        password=SUPABASE_DB_PASSWORD,
+        sslmode="require",
+    )
+    return _PGConn(pg_conn)
+
+
+def init_db():
+    conn = get_db()
+
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS users(
+        id SERIAL PRIMARY KEY,
+        name TEXT NOT NULL,
+        email TEXT UNIQUE NOT NULL,
+        password TEXT,
+        token TEXT,
+        google INTEGER DEFAULT 0
+    )
+    """)
+
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS chat_history(
+        id TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        session_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        timestamp TEXT NOT NULL
+    )
+    """)
+
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS sessions(
+        id TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        title TEXT,
+        summary TEXT DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """)
+
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS auth_tokens(
+        token TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        created_at TEXT NOT NULL
+    )
+    """)
+
+    conn.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS summary TEXT DEFAULT ''")
+
+    conn.commit()
+    conn.close()
+
+
+init_db()
+
+# One-time migration: carry any existing users.token values over into
+# auth_tokens (harmless / idempotent if there's nothing to migrate).
+try:
+    conn = get_db()
+    existing = conn.execute(
+        "SELECT id, token FROM users WHERE token IS NOT NULL AND token != ''"
+    ).fetchall()
+    now = datetime.utcnow().isoformat()
+    for row in existing:
+        conn.execute(
+            "INSERT INTO auth_tokens(token, user_id, created_at) VALUES (%s, %s, %s) ON CONFLICT (token) DO NOTHING",
+            (row["token"], row["id"], now)
+        )
+    conn.commit()
+    conn.close()
+except Exception as e:
+    print("auth_tokens migration failed:", e)
+
+# ==========================
+# User Functions
+# ==========================
+
+def generate_token():
+    return secrets.token_hex(32)
+
+def issue_token(conn, user_id):
+    token = generate_token()
+    conn.execute(
+        "INSERT INTO auth_tokens(token, user_id, created_at) VALUES (%s, %s, %s)",
+        (token, user_id, datetime.utcnow().isoformat())
+    )
+    return token
+
+def create_user(name, email, password):
+    conn = get_db()
+
+    existing = conn.execute(
+        "SELECT * FROM users WHERE email=%s",
+        (email,)
+    ).fetchone()
+
+    if existing:
+        conn.close()
+        return None, "Email already exists."
+
+    hashed = bcrypt.hashpw(
+        password.encode(),
+        bcrypt.gensalt()
+    ).decode()
+
+    result = conn.execute(
+        """
+        INSERT INTO users(name,email,password,token,google)
+        VALUES(%s,%s,%s,%s,0)
+        RETURNING id
+        """,
+        (name, email, hashed, "")
+    )
+    user_id = result.fetchone()["id"]
+
+    token = issue_token(conn, user_id)
+    conn.commit()
+
+    user = {
+        "id": user_id,
+        "name": name,
+        "email": email
+    }
+
+    conn.close()
+
+    return {
+        "token": token,
+        "user": user
+    }, None
+
+def login_user(email, password):
+    conn = get_db()
+
+    user = conn.execute(
+        "SELECT * FROM users WHERE email=%s",
+        (email,)
+    ).fetchone()
+
+    if not user:
+        conn.close()
+        return None
+
+    if user["google"] == 1:
+        conn.close()
+        return None
+
+    if not bcrypt.checkpw(
+        password.encode(),
+        user["password"].encode()
+    ):
+        conn.close()
+        return None
+
+    token = issue_token(conn, user["id"])
+    conn.commit()
+
+    result = {
+        "token": token,
+        "user": {
+            "id": user["id"],
+            "name": user["name"],
+            "email": user["email"]
+        }
+    }
+
+    conn.close()
+
+    return result
+
+def google_login(idinfo):
+    email = idinfo["email"]
+    name = idinfo.get("name", email.split("@")[0])
+
+    conn = get_db()
+
+    user = conn.execute(
+        "SELECT * FROM users WHERE email=%s",
+        (email,)
+    ).fetchone()
+
+    if user:
+        token = issue_token(conn, user["id"])
+        conn.commit()
+
+        result = {
+            "token": token,
+            "user": {
+                "id": user["id"],
+                "name": user["name"],
+                "email": user["email"]
+            }
+        }
+
+        conn.close()
+        return result
+
+    result_row = conn.execute(
+        """
+        INSERT INTO users(name,email,password,token,google)
+        VALUES(%s,%s,%s,%s,1)
+        RETURNING id
+        """,
+        (name, email, "", "")
+    )
+    user_id = result_row.fetchone()["id"]
+
+    token = issue_token(conn, user_id)
+    conn.commit()
+
+    result = {
+        "token": token,
+        "user": {
+            "id": user_id,
+            "name": name,
+            "email": email
+        }
+    }
+
+    conn.close()
+    return result
+
+# ==========================
+# Chat History Functions
+# ==========================
+
+def get_user_from_token(token):
+    if not token:
+        return None
+
+    conn = get_db()
+    user = conn.execute(
+        """
+        SELECT users.* FROM users
+        JOIN auth_tokens ON auth_tokens.user_id = users.id
+        WHERE auth_tokens.token = %s
+        """,
+        (token,)
+    ).fetchone()
+    conn.close()
+
+    return user
+
+def create_session(user_id, title="New conversation"):
+    session_id = str(uuid.uuid4())
+    now = datetime.utcnow().isoformat()
+
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO sessions (id, user_id, title, created_at, updated_at) VALUES (%s, %s, %s, %s, %s)",
+        (session_id, user_id, title, now, now)
+    )
+    conn.commit()
+    conn.close()
+
+    return session_id
+
+def get_sessions(user_id):
+    conn = get_db()
+    sessions = conn.execute(
+        "SELECT * FROM sessions WHERE user_id=%s ORDER BY updated_at DESC",
+        (user_id,)
+    ).fetchall()
+    conn.close()
+
+    return sessions
+
+def save_message(user_id, session_id, role, content):
+
+    msg_id = str(uuid.uuid4())
+    timestamp = datetime.utcnow().isoformat()
+
+    conn = get_db()
+
+    conn.execute(
+        """
+        INSERT INTO chat_history
+        (id,user_id,session_id,role,content,timestamp)
+        VALUES (%s,%s,%s,%s,%s,%s)
+        """,
+        (
+            msg_id,
+            user_id,
+            session_id,
+            role,
+            content,
+            timestamp
+        )
+    )
+
+    conn.execute(
+        """
+        UPDATE sessions
+        SET updated_at=%s
+        WHERE id=%s
+        """,
+        (
+            timestamp,
+            session_id
+        )
+    )
+
+    conn.commit()
+    conn.close()
+
+def get_chat_history(user_id, session_id, limit=20):
+    conn = get_db()
+    messages = conn.execute(
+        """
+        SELECT role, content FROM chat_history
+        WHERE user_id=%s AND session_id=%s
+        ORDER BY timestamp DESC LIMIT %s
+        """,
+        (user_id, session_id, limit)
+    ).fetchall()
+    conn.close()
+
+    return messages[::-1]
+
+def get_chat_history_for_display(user_id, session_id, limit=200):
+    conn = get_db()
+    messages = conn.execute(
+        """
+        SELECT role, content, timestamp FROM chat_history
+        WHERE user_id=%s AND session_id=%s
+        ORDER BY timestamp ASC LIMIT %s
+        """,
+        (user_id, session_id, limit)
+    ).fetchall()
+    conn.close()
+
+    return messages
+
+def get_session_summary(session_id):
+
+    conn = get_db()
+
+    row = conn.execute(
+        """
+        SELECT summary
+        FROM sessions
+        WHERE id=%s
+        """,
+        (session_id,)
+    ).fetchone()
+
+    conn.close()
+
+    if row:
+        return row["summary"] or ""
+
+    return ""
+
+
+def update_session_summary(session_id, summary):
+
+    conn = get_db()
+
+    conn.execute(
+        """
+        UPDATE sessions
+        SET summary=%s
+        WHERE id=%s
+        """,
+        (
+            summary,
+            session_id
+        )
+    )
+
+    conn.commit()
+    conn.close()
+
+def delete_session(user_id, session_id):
+    conn = get_db()
+    conn.execute(
+        "DELETE FROM chat_history WHERE user_id=%s AND session_id=%s",
+        (user_id, session_id)
+    )
+    conn.execute(
+        "DELETE FROM sessions WHERE user_id=%s AND id=%s",
+        (user_id, session_id)
+    )
+    conn.commit()
+    conn.close()
+
+def create_chat_summary(messages):
+    try:
+        response = client.chat.completions.create(
+            model="llama-3.1-8b-instant",
+            messages=messages,
+            temperature=0.2,
+            max_tokens=600,
+        )
+        return response.choices[0].message.content
+    except Exception as e:
+        print("create_chat_summary failed:", e)
+        return ""
+
+# ==========================
+# Authentication Decorator
+# ==========================
+
+def require_auth(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        token = request.headers.get('Authorization')
+        if not token:
+            return jsonify({"error": "Authentication required"}), 401
+
+        if token.startswith('Bearer '):
+            token = token[7:]
+
+        user = get_user_from_token(token)
+        if not user:
+            return jsonify({"error": "Invalid or expired token"}), 401
+
+        request.user = user
+        return f(*args, **kwargs)
+    return decorated
+
+# ==========================
+# File / Folder Understanding
+# ==========================
+
+MAX_FILE_CHARS = 12000
+MAX_FOLDER_FILE_CHARS = 3000
+MAX_FOLDER_FILES_WITH_CONTENT = 15
+
+
+def _strip_data_url_prefix(value):
+    if isinstance(value, str) and value.strip().startswith("data:") and "," in value:
+        return value.split(",", 1)[1]
+    return value
+
+
+def extract_text_from_binary(name, mime, base64_str):
+    try:
+        raw = base64.b64decode(_strip_data_url_prefix(base64_str))
+    except Exception as e:
+        print("Attachment base64 decode failed:", e)
+        return ""
+
+    lower_name = (name or "").lower()
+
+    if lower_name.endswith(".pdf") or mime == "application/pdf":
+        try:
+            import PyPDF2
+            reader = PyPDF2.PdfReader(io.BytesIO(raw))
+            pages_text = [page.extract_text() or "" for page in reader.pages]
+            return "\n".join(pages_text).strip()
+        except Exception as e:
+            print("PDF text extraction failed:", e)
+            return ""
+
+    if lower_name.endswith(".docx") or mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+        try:
+            import docx
+            doc = docx.Document(io.BytesIO(raw))
+            return "\n".join(p.text for p in doc.paragraphs).strip()
+        except Exception as e:
+            print("DOCX text extraction failed:", e)
+            return ""
+
+    try:
+        return raw.decode("utf-8")
+    except Exception:
+        return ""
+
+
+def build_file_context(file):
+    if not file:
+        return ""
+
+    name = file.get("name", "uploaded file")
+    is_text = file.get("isText")
+    mime = file.get("mime", "")
+    content = file.get("content", "") or ""
+
+    text = content if is_text else extract_text_from_binary(name, mime, content)
+
+    if not text:
+        return f"\n\n[Attached file: {name} — could not read text from this file type.]\n"
+
+    if len(text) > MAX_FILE_CHARS:
+        text = text[:MAX_FILE_CHARS] + "\n...[truncated]"
+
+    return f"\n\n--- Attached file: {name} ---\n{text}\n--- end of file ---\n"
+
+
+def build_folder_context(folder):
+    if not folder:
+        return ""
+
+    name = folder.get("name", "uploaded folder")
+    files = folder.get("files", []) or []
+
+    lines = [f"\n\n--- Attached folder: {name} ({len(files)} file(s)) ---"]
+
+    for i, f in enumerate(files):
+        path = f.get("path") or f.get("name", "file")
+        ftype = f.get("type")
+        content = f.get("content", "") or ""
+
+        if ftype == "text" and content and i < MAX_FOLDER_FILES_WITH_CONTENT:
+            text = content
+            if len(text) > MAX_FOLDER_FILE_CHARS:
+                text = text[:MAX_FOLDER_FILE_CHARS] + "\n...[truncated]"
+            lines.append(f"\n[{path}]\n{text}")
+        else:
+            lines.append(f"\n[{path}] (binary or skipped — not read)")
+
+    lines.append("\n--- end of folder ---\n")
+    return "\n".join(lines)
+
+
+# ==========================
+# Reasoning-model output cleanup
+# ==========================
+
+THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+UNCLOSED_THINK_RE = re.compile(r"<think>.*", re.DOTALL | re.IGNORECASE)
+
+
+def strip_thinking(text):
+    if not text:
+        return text
+    cleaned = THINK_BLOCK_RE.sub("", text)
+    cleaned = UNCLOSED_THINK_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+# ==========================
+# Web Search (via Groq's compound models)
+# ==========================
+
+def extract_search_sources(response):
+    urls = []
+    try:
+        message = response.choices[0].message
+        executed_tools = getattr(message, "executed_tools", None)
+        if not executed_tools:
+            return []
+
+        for tool_call in executed_tools:
+            results = getattr(tool_call, "search_results", None)
+            if not results:
+                continue
+            result_list = getattr(results, "results", results)
+            if not isinstance(result_list, (list, tuple)):
+                continue
+            for item in result_list:
+                url = None
+                if isinstance(item, dict):
+                    url = item.get("url") or item.get("link")
+                else:
+                    url = getattr(item, "url", None) or getattr(item, "link", None)
+                if url and url not in urls:
+                    urls.append(url)
+    except Exception as e:
+        print("extract_search_sources failed:", e)
+        return []
+
+    return urls
+
+
+def format_sources(urls):
+    if not urls:
+        return ""
+    lines = ["\n\n---\n**Sources:**"]
+    for i, url in enumerate(urls[:8], start=1):
+        lines.append(f"{i}. {url}")
+    return "\n".join(lines)
+
+
+# ==========================
+# Dedicated Weather Path (Open-Meteo — free, no API key)
+# ==========================
+
+_WEATHER_QUERY_RE = re.compile(
+    r"(?:weather|temperature|temp|feels? like|forecast)\s*(?:like\s*)?"
+    r"(?:in|at|for)\s+(?P<loc>[a-zA-Z\s,.'-]+?)\s*[\?\.!]*$",
+    re.IGNORECASE,
+)
+
+
+def detect_weather_query(message):
+    if not message:
+        return False
+    text = message.lower()
+    return any(kw in text for kw in ("weather", "temperature", "temp ", "forecast", "feels like"))
+
+
+def extract_weather_location(message):
+    if not message:
+        return None
+    m = _WEATHER_QUERY_RE.search(message.strip())
+    if m:
+        loc = m.group("loc").strip(" ,.")
+        if loc:
+            return loc
+    return None
+
+
+def _part_of_day_label(hour):
+    if 5 <= hour < 12:
+        return "Morning"
+    if 12 <= hour < 17:
+        return "Afternoon"
+    if 17 <= hour < 21:
+        return "Evening"
+    return "Night"
+
+
+_WMO_WEATHER_CODES = {
+    0: "Clear sky",
+    1: "Mainly clear",
+    2: "Partly cloudy",
+    3: "Overcast",
+    45: "Fog",
+    48: "Depositing rime fog",
+    51: "Light drizzle",
+    53: "Moderate drizzle",
+    55: "Dense drizzle",
+    56: "Light freezing drizzle",
+    57: "Dense freezing drizzle",
+    61: "Slight rain",
+    63: "Moderate rain",
+    65: "Heavy rain",
+    66: "Light freezing rain",
+    67: "Heavy freezing rain",
+    71: "Slight snow fall",
+    73: "Moderate snow fall",
+    75: "Heavy snow fall",
+    77: "Snow grains",
+    80: "Slight rain showers",
+    81: "Moderate rain showers",
+    82: "Violent rain showers",
+    85: "Slight snow showers",
+    86: "Heavy snow showers",
+    95: "Thunderstorm",
+    96: "Thunderstorm with slight hail",
+    99: "Thunderstorm with heavy hail",
+}
+
+
+def describe_weather_code(code):
+    if code is None:
+        return None
+    try:
+        return _WMO_WEATHER_CODES.get(int(code))
+    except (TypeError, ValueError):
+        return None
+
+
+def geocode_location(location):
+    try:
+        geo = http_requests.get(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            params={"name": location, "count": 1},
+            timeout=6,
+        ).json()
+        results = geo.get("results") or []
+        if not results:
+            return None
+        place = results[0]
+        lat, lon = place["latitude"], place["longitude"]
+        resolved_name = ", ".join(
+            p for p in (place.get("name"), place.get("admin1"), place.get("country")) if p
+        )
+
+        fc = http_requests.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": lat,
+                "longitude": lon,
+                "current": "temperature_2m,apparent_temperature,weather_code",
+                "timezone": "auto",
+            },
+            timeout=6,
+        ).json()
+        tz_name = fc.get("timezone")
+
+        return {
+            "name": resolved_name,
+            "latitude": lat,
+            "longitude": lon,
+            "timezone": tz_name,
+            "current": fc.get("current") or {},
+        }
+    except Exception as e:
+        print("geocode_location failed:", e)
+        return None
+
+
+def get_weather_snapshot(location):
+    place = geocode_location(location)
+    if not place:
+        return None
+
+    current = place["current"]
+    if "temperature_2m" not in current:
+        return None
+
+    local_time_str = None
+    part_of_day = None
+    tz_name = place.get("timezone")
+    if tz_name:
+        try:
+            tz = pytz.timezone(tz_name)
+            now_local = datetime.now(tz)
+            local_time_str = now_local.strftime("%I:%M %p")
+            part_of_day = _part_of_day_label(now_local.hour)
+        except Exception as e:
+            print("weather local-time resolution failed:", e)
+
+    return {
+        "location": place["name"],
+        "temp_c": current["temperature_2m"],
+        "feels_like_c": current.get("apparent_temperature"),
+        "condition": describe_weather_code(current.get("weather_code")),
+        "local_time": local_time_str,
+        "part_of_day": part_of_day,
+        "source_url": f"https://open-meteo.com/en/docs?latitude={place['latitude']}&longitude={place['longitude']}",
+    }
+
+
+_SESSION_LAST_WEATHER_LOCATION = {}
+
+_WEATHER_FOLLOWUP_WORDS = (
+    "night", "tonight", "tomorrow", "now", "today", "here", "outside",
+    "there", "morning", "evening", "rain", "raining", "hot", "cold",
+    "cloudy", "sunny", "humid", "windy",
+)
+
+
+def build_weather_context(snapshot):
+    if not snapshot:
+        return "", []
+    feels = snapshot["feels_like_c"]
+    condition = snapshot.get("condition")
+    local_time = snapshot.get("local_time")
+    part_of_day = snapshot.get("part_of_day")
+
+    lines = [
+        "\n\n--- Live weather data (authoritative — use this exact data, "
+        "ignore any conflicting number or condition you might otherwise "
+        "guess or search for) ---",
+        f"Location: {snapshot['location']}",
+        f"Current temperature: {snapshot['temp_c']}°C",
+    ]
+    if feels is not None:
+        lines.append(f"Feels like: {feels}°C")
+    if condition:
+        lines.append(f"Condition: {condition}")
+    if local_time and part_of_day:
+        lines.append(f"Local time there right now: {local_time} ({part_of_day})")
+
+    example = "\"It's Overcast, 28°C in Lahore right now (Evening, 8:14 PM), feels like 31°C.\""
+    instruction_parts = [
+        "Instructions: This is what \"weather\" means for this reply — always "
+        "state the CONDITION (clear/cloudy/rain/etc., word-for-word from "
+        "'Condition' above) together with the temperature."
+    ]
+    if local_time and part_of_day:
+        instruction_parts.append(
+            "Also state the local time-of-day using the exact "
+            "Morning/Afternoon/Evening/Night label given above — do not "
+            "guess or recompute it yourself."
+        )
+    instruction_parts.append(f"For example: {example}")
+    lines.append(" ".join(instruction_parts))
+
+    lines.append(
+        "Do not mention where this data came from. Do NOT run your own "
+        "search for this — this data is already correct and current."
+    )
+    lines.append("--- end of weather data ---\n")
+    return "\n".join(lines), [snapshot["source_url"]]
+
+
+# ==========================
+# Dedicated Time Path (pytz + Open-Meteo geocoding — accurate, worldwide)
+# ==========================
+
+_TIME_QUERY_RE = re.compile(
+    r"(?:what\s+)?(?:is\s+)?(?:the\s+)?(?:current\s+)?(?:time|clock)\s*(?:is it\s*)?(?:in|at|for)?\s*(?P<loc>[a-zA-Z\s,.'-]+?)\s*[\?\.!]*$",
+    re.IGNORECASE,
+)
+
+
+def detect_time_query(message):
+    if not message:
+        return False
+    text = message.lower()
+    return any(kw in text for kw in ("time", "clock", "what time", "current time"))
+
+
+def extract_time_location(message):
+    if not message:
+        return None
+    m = _TIME_QUERY_RE.search(message.strip())
+    if m:
+        loc = m.group("loc").strip(" ,.")
+        if loc:
+            return loc
+    return None
+
+
+def _normalize_location_text(text):
+    text = (text or "").lower().strip()
+    text = re.sub(r"[.,!?'\"]", "", text)
+    text = re.sub(r"\s+", "", text)
+    return text
+
+
+_CITY_ALIASES = {
+    "nyc": "New York",
+    "newyork": "New York",
+    "newyorkcity": "New York",
+    "la": "Los Angeles",
+    "losangeles": "Los Angeles",
+    "sf": "San Francisco",
+    "sanfran": "San Francisco",
+    "sanfrancisco": "San Francisco",
+    "dc": "Washington DC",
+    "washingtondc": "Washington DC",
+    "vegas": "Las Vegas",
+    "lasvegas": "Las Vegas",
+    "philly": "Philadelphia",
+    "chi": "Chicago",
+    "chitown": "Chicago",
+    "ldn": "London",
+    "hk": "Hong Kong",
+    "hongkong": "Hong Kong",
+    "kl": "Kuala Lumpur",
+    "kualalumpur": "Kuala Lumpur",
+    "blr": "Bangalore",
+    "bangalore": "Bengaluru",
+    "bombay": "Mumbai",
+    "calcutta": "Kolkata",
+    "madras": "Chennai",
+}
+
+_CITY_TIMEZONE_FALLBACK = {
+    "newyork": "America/New_York",
+    "london": "Europe/London",
+    "tokyo": "Asia/Tokyo",
+    "paris": "Europe/Paris",
+    "dubai": "Asia/Dubai",
+    "sydney": "Australia/Sydney",
+    "losangeles": "America/Los_Angeles",
+    "chicago": "America/Chicago",
+    "moscow": "Europe/Moscow",
+    "singapore": "Asia/Singapore",
+    "hongkong": "Asia/Hong_Kong",
+    "karachi": "Asia/Karachi",
+    "mumbai": "Asia/Kolkata",
+    "delhi": "Asia/Kolkata",
+    "berlin": "Europe/Berlin",
+    "rome": "Europe/Rome",
+    "madrid": "Europe/Madrid",
+    "toronto": "America/Toronto",
+    "vancouver": "America/Vancouver",
+    "islamabad": "Asia/Karachi",
+    "lahore": "Asia/Karachi",
+    "beijing": "Asia/Shanghai",
+    "shanghai": "Asia/Shanghai",
+    "seoul": "Asia/Seoul",
+    "bangkok": "Asia/Bangkok",
+    "jakarta": "Asia/Jakarta",
+    "manila": "Asia/Manila",
+    "tehran": "Asia/Tehran",
+    "istanbul": "Europe/Istanbul",
+    "cairo": "Africa/Cairo",
+    "johannesburg": "Africa/Johannesburg",
+    "saopaulo": "America/Sao_Paulo",
+    "mexicocity": "America/Mexico_City",
+    "buenosaires": "America/Argentina/Buenos_Aires",
+    "lima": "America/Lima",
+    "santiago": "America/Santiago",
+    "bogota": "America/Bogota",
+    "washingtondc": "America/New_York",
+    "sanfrancisco": "America/Los_Angeles",
+    "lasvegas": "America/Los_Angeles",
+    "philadelphia": "America/New_York",
+}
+
+
+def _resolve_via_fallback_map(normalized_loc):
+    for city, tz in _CITY_TIMEZONE_FALLBACK.items():
+        if city in normalized_loc or normalized_loc in city:
+            return tz
+    for tz in pytz.all_timezones:
+        if normalized_loc and normalized_loc in tz.lower().replace("_", "").replace("/", ""):
+            return tz
+    return None
+
+
+def get_current_time_in_location(location):
+    if not location:
+        return None
+
+    normalized = _normalize_location_text(location)
+    lookup_name = _CITY_ALIASES.get(normalized, location)
+
+    place = geocode_location(lookup_name)
+    tz_name = place.get("timezone") if place else None
+    display_name = place.get("name") if place else location.title()
+
+    if not tz_name:
+        tz_name = _resolve_via_fallback_map(normalized)
+
+    if not tz_name:
+        return None
+
+    try:
+        tz = pytz.timezone(tz_name)
+    except Exception as e:
+        print(f"Unknown timezone '{tz_name}' for location '{location}':", e)
+        return None
+
+    current_time = datetime.now(tz)
+    return {
+        "location": display_name,
+        "time": current_time.strftime('%I:%M %p'),
+        "date": current_time.strftime('%Y-%m-%d'),
+        "timezone": tz_name,
+    }
+
+
+def build_time_context(time_data):
+    if not time_data:
+        return ""
+    lines = [
+        "\n\n--- Live time data (authoritative — use this exact time, "
+        "do NOT run your own search or guess a different time) ---",
+        f"Location: {time_data['location']}",
+        f"Current time: {time_data['time']}",
+        f"Date: {time_data['date']}",
+        "Instructions: State the time directly and plainly, e.g. "
+        "\"It's 9:26 PM in New York right now.\" Do not mention where "
+        "this data came from.",
+        "--- end of time data ---\n"
+    ]
+    return "\n".join(lines)
+
+
+# ==========================
+# Guaranteed Web Search (DuckDuckGo via the `ddgs` package)
+# ==========================
+
+_SEARCH_KEYWORDS = (
+    "weather", "temperature", "forecast", "climate today",
+    "news", "headline", "breaking",
+    "today", "current", "currently", "right now", "happening now", "latest",
+    "score", "match result", "who won",
+    "price of", "stock price", "exchange rate", "worth today",
+    "what year is it", "what's the date", "what is the date", "what day is it",
+    "election", "president of", "prime minister of", "ceo of",
+    "live",
+    "check web", "check the web", "check online", "search web", "search the web",
+    "search online", "search it up", "look it up", "look this up", "google it",
+    "google this", "browse the internet", "browse the web",
+)
+
+
+def detect_needs_search(message):
+    if not message:
+        return False
+    text = message.lower()
+    return any(kw in text for kw in _SEARCH_KEYWORDS)
+
+
+def _run_ddgs_query(query, max_results, timelimit):
+    from ddgs import DDGS
+    raw_results = DDGS().text(query, max_results=max_results, timelimit=timelimit)
+    results = []
+    for r in raw_results:
+        results.append({
+            "title": r.get("title", ""),
+            "url": r.get("href") or r.get("url", ""),
+            "snippet": r.get("body", ""),
+        })
+    return results
+
+
+def perform_web_search(query, max_results=5, timelimit="d"):
+    for tl in (timelimit, "w", None):
+        try:
+            results = _run_ddgs_query(query, max_results, tl)
+            if results:
+                return results
+        except Exception as e:
+            print(f"perform_web_search failed (timelimit={tl}):", e)
+            continue
+    return []
+
+
+def build_search_context(results):
+    if not results:
+        return "", []
+
+    lines = [
+        "\n\n--- Live web search results (use these for anything time-sensitive) ---",
+        "Instructions: Read these results and answer the user's question directly "
+        "and concisely with the actual fact/number/answer (e.g. \"It's 22°C in "
+        "Lahore right now.\"). Do NOT mention the search, do NOT list or link the "
+        "source URLs, and do NOT say things like \"according to\" a website — "
+        "just state the answer as if you know it.",
+    ]
+    urls = []
+    for i, r in enumerate(results, start=1):
+        lines.append(f"{i}. {r['title']}\n{r['snippet']}\n({r['url']})")
+        if r["url"]:
+            urls.append(r["url"])
+    lines.append("--- end of search results ---\n")
+    return "\n".join(lines), urls
+
+
+# ==========================
+# Image Generation intent detection
+# ==========================
+
+_IMAGE_NOUN = r"(?:image|picture|photo|illustration|artwork|drawing|painting|wallpaper|logo|sketch|graphic|icon|poster|avatar|thumbnail|portrait|scene)"
+_IMAGE_VERB = r"(?:generate|create|make|draw|design|paint|render|produce)"
+
+_IMAGE_GEN_RE_EXPLICIT = re.compile(
+    rf"^(?:please\s+|can you\s+|could you\s+)*{_IMAGE_VERB}\s+(?:me\s+|us\s+)?(?:an?\s+)?"
+    rf"{_IMAGE_NOUN}s?\s*(?:of|for|showing|depicting|about)?\s*(.*)",
+    re.IGNORECASE,
+)
+
+_IMAGE_GEN_RE_DRAW = re.compile(
+    r"^(?:please\s+|can you\s+|could you\s+)*draw\s+(?:me\s+|us\s+)?(.*)",
+    re.IGNORECASE,
+)
+_DRAW_IDIOM_STARTS = ("a conclusion", "the line", "attention", "a blank", "a comparison", "a parallel", "a distinction")
+
+_IMAGE_GEN_RE_FALLBACK = re.compile(
+    rf"^(?:please\s+|can you\s+|could you\s+)*{_IMAGE_VERB}\s+(?:me\s+|us\s+)?(?:an?\s+)?(.*)",
+    re.IGNORECASE,
+)
+
+_NON_IMAGE_SUBJECT_STARTS = (
+    "plan", "list", "file", "folder", "project", "website", "site", "app",
+    "code", "script", "function", "class", "account", "table", "spreadsheet",
+    "document", "presentation", "slide", "report", "email", "essay", "story",
+    "poem", "song", "playlist", "joke", "summary", "outline", "schedule",
+    "budget", "recipe", "quiz", "resume", "cv", "letter", "invoice",
+    "database", "api", "form", "survey", "chart", "graph", "sound",
+    "video", "note", "checklist", "backup", "copy", "change",
+    "decision", "difference", "exception", "sense", "sure", "use of",
+)
+
+
+def detect_image_prompt(message):
+    if not message:
+        return None
+    text = message.strip()
+
+    m = _IMAGE_GEN_RE_EXPLICIT.match(text)
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+
+    m = _IMAGE_GEN_RE_DRAW.match(text)
+    if m:
+        subject = m.group(1).strip()
+        if subject and not subject.lower().startswith(_DRAW_IDIOM_STARTS):
+            return subject
+
+    m = _IMAGE_GEN_RE_FALLBACK.match(text)
+    if m:
+        subject = m.group(1).strip()
+        if subject and not subject.lower().startswith(_NON_IMAGE_SUBJECT_STARTS):
+            return subject
+
+    return None
+
+
+_IMAGE_EDIT_KEYWORDS = (
+    "make", "add", "change", "turn", "edit", "put", "give", "remove",
+    "replace", "transform", "convert", "apply", "overlay", "swap",
+    "recolor", "colorize", "cartoon", "cartoonify", "sketch", "paint",
+    "style", "filter", "background", "makeup", "face", "hat", "glasses",
+)
+
+
+def detect_image_edit_request(message):
+    if not message:
+        return False
+    text = message.lower().strip()
+    if re.search(r"\b(on|to|in)\s+this\s+(picture|image|photo)", text):
+        return True
+    return any(kw in text for kw in _IMAGE_EDIT_KEYWORDS)
+
+
+_VIDEO_NOUN = r"(?:video|clip|animation|gif|short film|reel)"
+
+_VIDEO_GEN_RE_EXPLICIT = re.compile(
+    rf"^(?:please\s+|can you\s+|could you\s+)*{_IMAGE_VERB}\s+(?:me\s+|us\s+)?(?:an?\s+)?"
+    rf"{_VIDEO_NOUN}s?\s*(?:of|for|showing|depicting|about)?\s*(.*)",
+    re.IGNORECASE,
+)
+
+_VIDEO_GEN_RE_ANIMATE = re.compile(
+    r"^(?:please\s+|can you\s+|could you\s+)*animate\s+(?:me\s+|us\s+)?(.*)",
+    re.IGNORECASE,
+)
+
+
+def detect_video_prompt(message):
+    if not message:
+        return None
+    text = message.strip()
+
+    m = _VIDEO_GEN_RE_EXPLICIT.match(text)
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+
+    m = _VIDEO_GEN_RE_ANIMATE.match(text)
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+
+    return None
+
+
+_TTS_RE = re.compile(
+    r"^(?:please\s+|can you\s+|could you\s+)*"
+    r"(?:say|speak|read(?:\s+out)?(?:\s+loud)?|narrate|"
+    r"convert(?:\s+this|\s+that)?\s+to\s+speech|text\s+to\s+speech)"
+    r"\s*[:\-]?\s*(.*)",
+    re.IGNORECASE,
+)
+
+
+def detect_tts_prompt(message):
+    if not message:
+        return None
+    text = message.strip()
+    m = _TTS_RE.match(text)
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+    return None
+
+
+# ==========================
+# Image Generation — Cloudflare Workers AI (Flux Schnell) — PRIMARY
+# ==========================
+
+CF_FLUX_URL_TEMPLATE = (
+    "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/"
+    "@cf/black-forest-labs/flux-1-schnell"
+)
+
+
+def generate_image_cloudflare_flux(prompt):
+    if not (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN):
+        print("generate_image_cloudflare_flux: Cloudflare credentials not set, skipping")
+        return None
+
+    clean_prompt = (prompt or "").strip() or "a beautiful landscape"
+    url = CF_FLUX_URL_TEMPLATE.format(account_id=CLOUDFLARE_ACCOUNT_ID)
+
+    try:
+        resp = http_requests.post(
+            url,
+            headers={"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}"},
+            json={"prompt": clean_prompt},
+            timeout=45,
+        )
+        if resp.status_code != 200:
+            print(f"generate_image_cloudflare_flux: HTTP {resp.status_code} — {resp.text[:500]}")
+            return None
+
+        data = resp.json()
+        if not data.get("success"):
+            print(f"generate_image_cloudflare_flux: API reported failure — {data.get('errors')}")
+            return None
+
+        b64_image = (data.get("result") or {}).get("image")
+        if not b64_image:
+            print("generate_image_cloudflare_flux: no image in response")
+            return None
+
+        image_bytes = base64.b64decode(b64_image)
+        filename = f"{uuid.uuid4().hex[:12]}.jpg"
+
+        storage_url = upload_to_supabase_storage(image_bytes, f"images/{filename}", "image/jpeg")
+        if storage_url:
+            return storage_url
+
+        filepath = os.path.join(GENERATED_IMAGES_DIR, filename)
+        with open(filepath, "wb") as f:
+            f.write(image_bytes)
+        return f"{BACKEND_BASE_URL}/generated_images/{filename}"
+
+    except Exception as e:
+        print("generate_image_cloudflare_flux failed:", e)
+        return None
+
+
+CF_IMG2IMG_URL_TEMPLATE = (
+    "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/"
+    "@cf/runwayml/stable-diffusion-v1-5-img2img"
+)
+
+
+def generate_image_edit_cloudflare(prompt, image_bytes, strength=0.75):
+    if not (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN):
+        print("generate_image_edit_cloudflare: Cloudflare credentials not set, skipping")
+        return None
+
+    clean_prompt = (prompt or "").strip() or "edit this image"
+    url = CF_IMG2IMG_URL_TEMPLATE.format(account_id=CLOUDFLARE_ACCOUNT_ID)
+
+    try:
+        resp = http_requests.post(
+            url,
+            headers={"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}"},
+            json={
+                "prompt": clean_prompt,
+                "image": list(image_bytes),
+                "strength": strength,
+            },
+            timeout=60,
+        )
+        if resp.status_code != 200:
+            print(f"generate_image_edit_cloudflare: HTTP {resp.status_code} — {resp.text[:300]}")
+            return None
+
+        content_type = resp.headers.get("Content-Type", "")
+        if "application/json" in content_type:
+            data = resp.json()
+            if not data.get("success", True):
+                print(f"generate_image_edit_cloudflare: API failure — {data.get('errors')}")
+                return None
+            b64_image = (data.get("result") or {}).get("image")
+            if not b64_image:
+                print("generate_image_edit_cloudflare: no image in JSON response")
+                return None
+            out_bytes = base64.b64decode(b64_image)
+        else:
+            out_bytes = resp.content
+
+        filename = f"{uuid.uuid4().hex[:12]}.png"
+
+        storage_url = upload_to_supabase_storage(out_bytes, f"images/{filename}", "image/png")
+        if storage_url:
+            return storage_url
+
+        filepath = os.path.join(GENERATED_IMAGES_DIR, filename)
+        with open(filepath, "wb") as f:
+            f.write(out_bytes)
+        return f"{BACKEND_BASE_URL}/generated_images/{filename}"
+
+    except Exception as e:
+        print("generate_image_edit_cloudflare failed:", e)
+        return None
+
+
+NANO_BANANA_MODEL = "gemini-2.5-flash-image"
+NANO_BANANA_URL = (
+    f"https://generativelanguage.googleapis.com/v1beta/models/{NANO_BANANA_MODEL}:generateContent"
+)
+
+
+def generate_image_nano_banana(prompt):
+    if not GEMINI_API_KEY:
+        print("generate_image_nano_banana: GEMINI_API_KEY not set, skipping")
+        return None
+
+    clean_prompt = (prompt or "").strip() or "a beautiful landscape"
+
+    try:
+        resp = http_requests.post(
+            NANO_BANANA_URL,
+            params={"key": GEMINI_API_KEY},
+            json={
+                "contents": [{"parts": [{"text": clean_prompt}]}],
+                "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]},
+            },
+            timeout=45,
+        )
+        if resp.status_code != 200:
+            print(f"generate_image_nano_banana: HTTP {resp.status_code} — {resp.text[:500]}")
+            return None
+        data = resp.json()
+
+        candidates = data.get("candidates") or []
+        if not candidates:
+            print("generate_image_nano_banana: no candidates in response")
+            return None
+
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        for part in parts:
+            inline_data = part.get("inlineData") or part.get("inline_data")
+            if inline_data and inline_data.get("data"):
+                image_bytes = base64.b64decode(inline_data["data"])
+                filename = f"{uuid.uuid4().hex[:12]}.png"
+
+                storage_url = upload_to_supabase_storage(image_bytes, f"images/{filename}", "image/png")
+                if storage_url:
+                    return storage_url
+
+                filepath = os.path.join(GENERATED_IMAGES_DIR, filename)
+                with open(filepath, "wb") as f:
+                    f.write(image_bytes)
+                return f"{BACKEND_BASE_URL}/generated_images/{filename}"
+        return None
+
+    except Exception as e:
+        print("generate_image_nano_banana failed:", e)
+        return None
+
+
+def generate_image(prompt):
+    return (
+        generate_image_cloudflare_flux(prompt)
+        or generate_image_nano_banana(prompt)
+    )
+
+
+# ==========================
+# Speech-to-Text (Whisper Large v3 Turbo — via Groq)
+# ==========================
+
+def transcribe_audio_whisper(audio_bytes, filename="audio.wav"):
+    try:
+        transcription = client.audio.transcriptions.create(
+            file=(filename, audio_bytes),
+            model="whisper-large-v3-turbo",
+            response_format="json",
+        )
+        return transcription.text
+    except Exception as e:
+        print("transcribe_audio_whisper failed:", e)
+        return None
+
+
+# ==========================
+# Text-to-Speech (Orpheus — via Groq)
+# ==========================
+
+ORPHEUS_MODEL = "canopylabs/orpheus-v1-english"
+ORPHEUS_DEFAULT_VOICE = "austin"
+
+
+def generate_speech_orpheus(text, voice=ORPHEUS_DEFAULT_VOICE):
+    clean_text = (text or "").strip()
+    if not clean_text:
+        return None
+    try:
+        response = client.audio.speech.create(
+            model=ORPHEUS_MODEL,
+            voice=voice,
+            input=clean_text,
+            response_format="wav",
+        )
+        filename = f"{uuid.uuid4().hex[:12]}.wav"
+        filepath = os.path.join(GENERATED_AUDIO_DIR, filename)
+        response.write_to_file(filepath)
+
+        with open(filepath, "rb") as f:
+            audio_bytes = f.read()
+        storage_url = upload_to_supabase_storage(audio_bytes, f"audio/{filename}", "audio/wav")
+        if storage_url:
+            return storage_url
+
+        return f"{BACKEND_BASE_URL}/generated_audio/{filename}"
+    except Exception as e:
+        print("generate_speech_orpheus failed:", e)
+        return None
+
+
+# ==========================
+# Video Generation (CogVideoX-5B — free community Hugging Face Space)
+# ==========================
+# NOTE: outbound calls to huggingface.co / *.hf.space must be reachable
+# from wherever this is deployed (Vercel's egress is generally open, but
+# confirm if this starts failing there).
+
+COGVIDEOX_SPACE = "zai-org/CogVideoX-5B-Space"
+
+
+def generate_video_cogvideox(prompt, image_input=None):
+    clean_prompt = (prompt or "").strip()
+    if not clean_prompt:
+        return None
+    try:
+        from gradio_client import Client
+        gclient = Client(COGVIDEOX_SPACE)
+
+        result = gclient.predict(
+            prompt=clean_prompt,
+            image_input=image_input,
+            api_name="/generate",
+        )
+        video_path = result[0] if isinstance(result, (list, tuple)) else result
+        if not video_path or not os.path.exists(video_path):
+            print("generate_video_cogvideox: Space returned no valid file path")
+            return None
+
+        filename = f"{uuid.uuid4().hex[:12]}.mp4"
+
+        with open(video_path, "rb") as src:
+            video_bytes = src.read()
+
+        storage_url = upload_to_supabase_storage(video_bytes, f"videos/{filename}", "video/mp4")
+        if storage_url:
+            return storage_url
+
+        dest_path = os.path.join(GENERATED_VIDEOS_DIR, filename)
+        with open(dest_path, "wb") as dst:
+            dst.write(video_bytes)
+
+        return f"{BACKEND_BASE_URL}/generated_videos/{filename}"
+    except Exception as e:
+        print("generate_video_cogvideox failed:", e)
+        return None
+
+
+# ==========================
+# File / Folder Generation ("make me a file/folder")
+# ==========================
+
+FILE_BLOCK_RE = re.compile(r"\[FILE:\s*(.+?)\s*\]\s*\n?(.*?)\[/FILE\]", re.DOTALL)
+
+
+def extract_and_package_files(reply_text):
+    matches = FILE_BLOCK_RE.findall(reply_text)
+    if not matches:
+        return reply_text, None, None
+
+    zip_id = uuid.uuid4().hex[:12]
+    zip_filename = f"{zip_id}.zip"
+    zip_path = os.path.join(GENERATED_FILES_DIR, zip_filename)
+
+    try:
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for raw_path, content in matches:
+                safe_path = raw_path.strip().lstrip("/\\")
+                safe_path = re.sub(r"\.\.[/\\]", "", safe_path)
+                if not safe_path:
+                    continue
+                zf.writestr(safe_path, content)
+    except Exception as e:
+        print("Failed to package generated files:", e)
+        return reply_text, None, None
+
+    cleaned_reply = FILE_BLOCK_RE.sub("", reply_text)
+    cleaned_reply = re.sub(r"\n{3,}", "\n\n", cleaned_reply).strip()
+    if not cleaned_reply:
+        file_count = len(matches)
+        cleaned_reply = f"📁 Ready — {file_count} file{'s' if file_count != 1 else ''} below."
+
+    file_label = "project.zip" if len(matches) > 1 else (matches[0][0].split("/")[-1] or "file.txt")
+
+    with open(zip_path, "rb") as f:
+        zip_bytes = f.read()
+    storage_url = upload_to_supabase_storage(zip_bytes, f"files/{zip_filename}", "application/zip")
+    file_url = storage_url or f"{BACKEND_BASE_URL}/download/{zip_filename}"
+
+    return cleaned_reply, file_url, file_label
+
+
+# ==========================
+# Routes
+# ==========================
 
 @app.get("/")
-def read_root():
-    return """
-    <!DOCTYPE html>
-    <html lang="en">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Vercel + Flask</title>
-        <link rel="icon" type="image/svg+xml" href="/favicon.ico">
-        <style>
-            * { margin: 0; padding: 0; box-sizing: border-box; }
-            body {
-                font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen', 'Ubuntu', 'Cantarell', sans-serif;
-                background-color: #000000; color: #ffffff; line-height: 1.6; min-height: 100vh;
-                display: flex; flex-direction: column;
+def home():
+    return "🤖 IlmCoreAI Backend Running"
+
+@app.get("/health")
+def health():
+    return jsonify({
+        "status": "ok",
+        "message": "IlmCoreAI Backend Online"
+    })
+
+@app.get("/download/<path:filename>")
+def download_generated_file(filename):
+    """Local-storage fallback only — used when Supabase Storage isn't
+    configured. On Vercel this only works within the same warm instance
+    that wrote the file, so Storage should be configured for production."""
+    return send_from_directory(GENERATED_FILES_DIR, filename, as_attachment=True)
+
+
+@app.get("/generated_images/<path:filename>")
+def serve_generated_image(filename):
+    return send_from_directory(GENERATED_IMAGES_DIR, filename)
+
+
+@app.get("/generated_audio/<path:filename>")
+def serve_generated_audio(filename):
+    return send_from_directory(GENERATED_AUDIO_DIR, filename)
+
+
+@app.get("/generated_videos/<path:filename>")
+def serve_generated_video(filename):
+    return send_from_directory(GENERATED_VIDEOS_DIR, filename)
+
+# --------------------------
+# Auth Routes
+# --------------------------
+
+@app.post("/auth/register")
+def register():
+    data = request.get_json() or {}
+    name = data.get("name", "").strip()
+    email = data.get("email", "").strip().lower()
+    password = data.get("password", "")
+
+    if not name or not email or not password:
+        return jsonify({"error": "Please fill all fields."}), 400
+
+    result, error = create_user(name, email, password)
+    if error:
+        return jsonify({"error": error}), 400
+
+    return jsonify(result)
+
+@app.post("/auth/login")
+def login():
+    data = request.get_json() or {}
+    email = data.get("email", "").strip().lower()
+    password = data.get("password", "")
+
+    result = login_user(email, password)
+    if not result:
+        return jsonify({"error": "Invalid email or password."}), 401
+
+    return jsonify(result)
+
+@app.post("/auth/google")
+def google():
+    data = request.get_json() or {}
+    token = data.get("id_token")
+
+    if not token:
+        return jsonify({"error": "Missing Google token."}), 400
+
+    try:
+        idinfo = id_token.verify_oauth2_token(
+            token,
+            requests.Request(),
+            GOOGLE_CLIENT_ID
+        )
+        result = google_login(idinfo)
+        return jsonify(result)
+    except Exception as e:
+        return jsonify({
+            "error": "Invalid Google token.",
+            "details": str(e)
+        }), 401
+
+# --------------------------
+# Sessions
+# --------------------------
+
+@app.get("/sessions")
+@require_auth
+def list_sessions():
+    sessions = get_sessions(request.user["id"])
+    return jsonify({"sessions": sessions})
+
+@app.get("/sessions/<session_id>/messages")
+@require_auth
+def session_messages(session_id):
+    conn = get_db()
+    session_row = conn.execute(
+        "SELECT * FROM sessions WHERE id=%s AND user_id=%s",
+        (session_id, request.user["id"])
+    ).fetchone()
+    conn.close()
+
+    if not session_row:
+        return jsonify({"error": "Conversation not found"}), 404
+
+    messages = get_chat_history_for_display(request.user["id"], session_id)
+    return jsonify({"messages": messages})
+
+@app.delete("/sessions/<session_id>")
+@require_auth
+def delete_session_route(session_id):
+    conn = get_db()
+    session_row = conn.execute(
+        "SELECT * FROM sessions WHERE id=%s AND user_id=%s",
+        (session_id, request.user["id"])
+    ).fetchone()
+    conn.close()
+
+    if not session_row:
+        return jsonify({"error": "Conversation not found"}), 404
+
+    delete_session(request.user["id"], session_id)
+    return jsonify({"success": True})
+
+# --------------------------
+# Chat
+# --------------------------
+
+@app.post("/chat")
+@require_auth
+def chat():
+    data = request.get_json() or {}
+
+    message = data.get("message", "").strip()
+    image = data.get("image")
+    file = data.get("file")
+    folder = data.get("folder")
+    session_id = data.get("session_id")
+
+    image_prompt = detect_image_prompt(message) if not image and not file and not folder else None
+    generate_image_flag = bool(data.get("generateImage")) or image_prompt is not None
+
+    video_prompt = (
+        detect_video_prompt(message)
+        if not image and not file and not folder and not generate_image_flag
+        else None
+    )
+    generate_video = bool(data.get("generateVideo")) or video_prompt is not None
+
+    tts_prompt = (
+        detect_tts_prompt(message)
+        if not image and not file and not folder and not generate_image_flag and not generate_video
+        else None
+    )
+    generate_speech = bool(data.get("generateSpeech")) or tts_prompt is not None
+
+    user_id = request.user["id"]
+
+    if not message and not image and not file and not folder:
+        return jsonify({"error": "Please type a message, upload a file, or attach an image."}), 400
+
+    MAX_IMAGE_B64_CHARS = 4 * 1024 * 1024
+    if image and len(image) > MAX_IMAGE_B64_CHARS:
+        return jsonify({
+            "error": "That image is too large. Please use a smaller image (roughly under 3MB)."
+        }), 413
+
+    if not session_id:
+        if message:
+            title = message[:60] + ("..." if len(message) > 60 else "")
+        elif file:
+            title = f"File: {file.get('name', 'upload')}"
+        elif folder:
+            title = f"Folder: {folder.get('name', 'upload')}"
+        else:
+            title = "New conversation"
+        session_id = create_session(user_id, title)
+    else:
+        conn = get_db()
+        session_row = conn.execute(
+            "SELECT * FROM sessions WHERE id=%s AND user_id=%s",
+            (session_id, user_id)
+        ).fetchone()
+        conn.close()
+
+        if not session_row:
+            return jsonify({"error": "Invalid session"}), 404
+
+    save_message(user_id, session_id, "user", message)
+
+    if generate_image_flag:
+        image_url = generate_image(image_prompt or message)
+
+        if image_url:
+            assistant_note = f"🎨 Generated an image for: \"{image_prompt or message}\""
+            save_message(user_id, session_id, "assistant", assistant_note)
+            return jsonify({
+                "reply": assistant_note,
+                "image_url": image_url,
+                "session_id": session_id,
+            })
+        else:
+            fail_note = (
+                "⚠️ Sorry, I couldn't generate that image right now "
+                "(image generation may be unavailable or its free-tier "
+                "limit may have been reached). Please try again shortly."
+            )
+            save_message(user_id, session_id, "assistant", fail_note)
+            return jsonify({"reply": fail_note, "session_id": session_id}), 503
+
+    if image and detect_image_edit_request(message):
+        try:
+            raw_bytes = base64.b64decode(_strip_data_url_prefix(image))
+        except Exception as e:
+            raw_bytes = None
+            print("Image edit: failed to decode incoming image:", e)
+
+        if raw_bytes:
+            edited_url = generate_image_edit_cloudflare(message, raw_bytes)
+            if edited_url:
+                assistant_note = f"🎨 Edited the image: \"{message}\""
+                save_message(user_id, session_id, "assistant", assistant_note)
+                return jsonify({
+                    "reply": assistant_note,
+                    "image_url": edited_url,
+                    "session_id": session_id,
+                })
+            else:
+                fail_note = (
+                    "⚠️ Sorry, I couldn't edit that image right now "
+                    "(image editing may be unavailable or its free-tier "
+                    "limit may have been reached). Please try again shortly."
+                )
+                save_message(user_id, session_id, "assistant", fail_note)
+                return jsonify({"reply": fail_note, "session_id": session_id}), 503
+        else:
+            fail_note = "⚠️ Sorry, that image couldn't be read. Please try uploading it again."
+            save_message(user_id, session_id, "assistant", fail_note)
+            return jsonify({"reply": fail_note, "session_id": session_id}), 400
+
+    if generate_video:
+        video_url = generate_video_cogvideox(video_prompt or message)
+
+        if video_url:
+            assistant_note = f"🎬 Generated a video for: \"{video_prompt or message}\""
+            save_message(user_id, session_id, "assistant", assistant_note)
+            return jsonify({
+                "reply": assistant_note,
+                "video_url": video_url,
+                "session_id": session_id,
+            })
+        else:
+            fail_note = (
+                "⚠️ Sorry, I couldn't generate that video right now "
+                "(the free community video queue may be busy or "
+                "temporarily unavailable). Please try again shortly."
+            )
+            save_message(user_id, session_id, "assistant", fail_note)
+            return jsonify({"reply": fail_note, "session_id": session_id}), 503
+
+    if generate_speech:
+        audio_url = generate_speech_orpheus(tts_prompt or message)
+
+        if audio_url:
+            assistant_note = "🔊 Here's the audio."
+            save_message(user_id, session_id, "assistant", assistant_note)
+            return jsonify({
+                "reply": assistant_note,
+                "audio_url": audio_url,
+                "session_id": session_id,
+            })
+        else:
+            fail_note = "⚠️ Sorry, I couldn't generate that audio right now. Please try again shortly."
+            save_message(user_id, session_id, "assistant", fail_note)
+            return jsonify({"reply": fail_note, "session_id": session_id}), 503
+
+    extra_context = build_file_context(file) + build_folder_context(folder)
+
+    manual_search_urls = []
+    injected_authoritative_data = False
+
+    is_time_query = detect_time_query(message)
+    if is_time_query and not image:
+        location = extract_time_location(message)
+        if location:
+            time_data = get_current_time_in_location(location)
+            if time_data:
+                extra_context += build_time_context(time_data)
+                injected_authoritative_data = True
+            else:
+                clarify = (
+                    f"I couldn't find a timezone for \"{location}\". "
+                    "Could you specify the country or a nearby major city?"
+                )
+                save_message(user_id, session_id, "assistant", clarify)
+                return jsonify({"reply": clarify, "session_id": session_id})
+        else:
+            clarify = "Which city would you like the time for?"
+            save_message(user_id, session_id, "assistant", clarify)
+            return jsonify({"reply": clarify, "session_id": session_id})
+
+    is_weather_followup = (
+        session_id in _SESSION_LAST_WEATHER_LOCATION
+        and not detect_weather_query(message)
+        and len(message.split()) <= 8
+        and any(w in message.lower() for w in _WEATHER_FOLLOWUP_WORDS)
+    )
+    is_weather_related = detect_weather_query(message) or is_weather_followup
+
+    if not image and not is_time_query and (detect_needs_search(message) or is_weather_related):
+        weather_context, weather_urls = "", []
+        if is_weather_related:
+            location = extract_weather_location(message) or _SESSION_LAST_WEATHER_LOCATION.get(session_id)
+            if location:
+                snapshot = get_weather_snapshot(location)
+                if snapshot:
+                    _SESSION_LAST_WEATHER_LOCATION[session_id] = snapshot["location"]
+                weather_context, weather_urls = build_weather_context(snapshot)
+
+        if weather_context:
+            extra_context += weather_context
+            manual_search_urls = weather_urls
+            injected_authoritative_data = True
+        elif is_weather_related:
+            clarify = "Which city would you like the weather for?"
+            save_message(user_id, session_id, "assistant", clarify)
+            return jsonify({"reply": clarify, "session_id": session_id})
+        else:
+            search_results = perform_web_search(message, timelimit="d")
+            search_context, manual_search_urls = build_search_context(search_results)
+            extra_context += search_context
+
+    summary = get_session_summary(session_id)
+    history = get_chat_history(user_id, session_id, limit=6)
+
+    messages = [
+        {
+            "role": "system",
+            "content": SYSTEM_PROMPT
+        }
+    ]
+
+    if summary:
+        messages.append({
+            "role": "system",
+            "content": f"Conversation summary:\n{summary}"
+        })
+
+    if extra_context:
+        messages.append({
+            "role": "system",
+            "content": extra_context.strip()
+        })
+
+    messages.extend(history)
+
+    if image:
+        vision_prefix = (
+            "[The image below was just attached to THIS message. It is a "
+            "brand new image, not the same one from any earlier point in "
+            "this conversation. Describe only what is actually visible in "
+            "THIS image — do not assume it matches, relates to, or is a "
+            "version of anything discussed previously.]\n\n"
+        )
+        messages.append({
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": vision_prefix + (message or "Analyze this image.")
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": image
+                    }
+                }
+            ]
+        })
+    else:
+        messages.append({
+            "role": "user",
+            "content": message or "Please review the attached file."
+        })
+
+    if image:
+        MODELS = IMAGE_MODELS
+    elif injected_authoritative_data:
+        MODELS = TEXT_MODELS
+    else:
+        MODELS = COMPOUND_MODELS + TEXT_MODELS
+
+    def reasoning_params_for(provider, model_id):
+        if provider != "groq":
+            return {}
+        if model_id == "qwen/qwen3.6-27b":
+            return {"reasoning_effort": "none"}
+        if model_id in ("openai/gpt-oss-120b", "openai/gpt-oss-20b"):
+            return {"reasoning_effort": "low"}
+        return {}
+
+    reply = None
+
+    for provider, model in MODELS:
+        provider_client = get_client_for_provider(provider)
+        if provider_client is None:
+            print(f"Skipping {provider}/{model} — no API key configured for '{provider}'")
+            continue
+
+        try:
+            print(f"Trying model: {provider}/{model}")
+
+            response = provider_client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=0.7,
+                max_tokens=4096,
+                **reasoning_params_for(provider, model),
+            )
+
+            reply = strip_thinking(response.choices[0].message.content)
+            if not reply:
+                print(f"{provider}/{model} returned only reasoning, no final answer — trying next model")
+                reply = None
+                continue
+
+            compound_sources = []
+            if model in ("groq/compound", "groq/compound-mini"):
+                compound_sources = extract_search_sources(response)
+
+            all_sources = list(manual_search_urls)
+            for url in compound_sources:
+                if url not in all_sources:
+                    all_sources.append(url)
+            reply += format_sources(all_sources)
+
+            print(f"Using model: {provider}/{model}")
+            break
+
+        except Exception as e:
+            print(f"Model {provider}/{model} failed: {e}")
+            continue
+
+    if reply is None:
+        return jsonify({
+            "reply": "⚠️ IlmCore AI is temporarily busy. Please try again in a few seconds.",
+            "session_id": session_id
+        }), 503
+
+    reply, file_url, file_label = extract_and_package_files(reply)
+
+    save_message(user_id, session_id, "assistant", reply)
+
+    conn = get_db()
+
+    count = conn.execute(
+        """
+        SELECT COUNT(*) as total
+        FROM chat_history
+        WHERE session_id=%s
+        """,
+        (session_id,)
+    ).fetchone()["total"]
+
+    conn.close()
+
+    if count % 10 == 0:
+        current_summary = get_session_summary(session_id)
+        recent = get_chat_history(user_id, session_id, limit=10)
+
+        summary_prompt = [
+            {
+                "role": "system",
+                "content": (
+                    "Update this conversation summary.\n"
+                    "Keep important facts, names, preferences, decisions and context.\n"
+                    "Keep it under 1000 words."
+                )
+            },
+            {
+                "role": "user",
+                "content":
+                    f"Current Summary:\n{current_summary}\n\n"
+                    f"Recent Messages:\n{recent}"
             }
-            header { border-bottom: 1px solid #333333; padding: 0; }
-            nav { max-width: 1200px; margin: 0 auto; display: flex; align-items: center; padding: 1rem 2rem; gap: 2rem; }
-            .logo { font-size: 1.25rem; font-weight: 600; color: #ffffff; text-decoration: none; }
-            .nav-links { display: flex; gap: 1.5rem; margin-left: auto; }
-            .nav-links a { text-decoration: none; color: #888888; padding: 0.5rem 1rem; border-radius: 6px; transition: all 0.2s ease; font-size: 0.875rem; font-weight: 500; }
-            .nav-links a:hover { color: #ffffff; background-color: #111111; }
-            main { flex: 1; max-width: 1200px; margin: 0 auto; padding: 4rem 2rem; display: flex; flex-direction: column; align-items: center; text-align: center; }
-            .hero { margin-bottom: 3rem; }
-            .hero-code { margin-top: 2rem; width: 100%; max-width: 900px; display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
-            .hero-code pre { background-color: #0a0a0a; border: 1px solid #333333; border-radius: 8px; padding: 1.5rem; text-align: left; grid-column: 1 / -1; }
-            h1 { font-size: 3rem; font-weight: 700; margin-bottom: 1rem; background: linear-gradient(to right, #ffffff, #888888); -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text; }
-            .subtitle { font-size: 1.25rem; color: #888888; margin-bottom: 2rem; max-width: 600px; }
-            .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1.5rem; width: 100%; max-width: 900px; }
-            .card { background-color: #111111; border: 1px solid #333333; border-radius: 8px; padding: 1.5rem; transition: all 0.2s ease; text-align: left; }
-            .card:hover { border-color: #555555; transform: translateY(-2px); }
-            .card h3 { font-size: 1.125rem; font-weight: 600; margin-bottom: 0.5rem; color: #ffffff; }
-            .card p { color: #888888; font-size: 0.875rem; margin-bottom: 1rem; }
-            .card a { display: inline-flex; align-items: center; color: #ffffff; text-decoration: none; font-size: 0.875rem; font-weight: 500; padding: 0.5rem 1rem; background-color: #222222; border-radius: 6px; border: 1px solid #333333; transition: all 0.2s ease; }
-            .card a:hover { background-color: #333333; border-color: #555555; }
-            .status-badge { display: inline-flex; align-items: center; gap: 0.5rem; background-color: #0070f3; color: #ffffff; padding: 0.25rem 0.75rem; border-radius: 20px; font-size: 0.75rem; font-weight: 500; margin-bottom: 2rem; }
-            .status-dot { width: 6px; height: 6px; background-color: #00ff88; border-radius: 50%; }
-            pre { background-color: #0a0a0a; border: 1px solid #333333; border-radius: 6px; padding: 1rem; overflow-x: auto; margin: 0; }
-            code { font-family: 'SF Mono', Monaco, 'Cascadia Code', 'Roboto Mono', Consolas, 'Courier New', monospace; font-size: 0.85rem; line-height: 1.5; color: #ffffff; }
-            .keyword { color: #ff79c6; }
-            .string { color: #f1fa8c; }
-            .function { color: #50fa7b; }
-            .class { color: #8be9fd; }
-            .module { color: #8be9fd; }
-            .variable { color: #f8f8f2; }
-            .decorator { color: #ffb86c; }
-            @media (max-width: 768px) {
-                nav { padding: 1rem; flex-direction: column; gap: 1rem; }
-                .nav-links { margin-left: 0; }
-                main { padding: 2rem 1rem; }
-                h1 { font-size: 2rem; }
-                .hero-code { grid-template-columns: 1fr; }
-                .cards { grid-template-columns: 1fr; }
-            }
-        </style>
-    </head>
-    <body>
-        <header>
-            <nav>
-                <a href="/" class="logo">Vercel + Flask</a>
-                <div class="nav-links">
-                    <a href="/api/data">API</a>
-                </div>
-            </nav>
-        </header>
-        <main>
-            <div class="hero">
-                <h1>Vercel + Flask</h1>
-                <div class="hero-code">
-                    <pre><code><span class="keyword">from</span> <span class="module">flask</span> <span class="keyword">import</span> <span class="class">Flask</span>
+        ]
 
-<span class="variable">app</span> = <span class="class">Flask</span>(<span class="string">__name__</span>)
+        new_summary = create_chat_summary(summary_prompt)
 
-<span class="decorator">@app.get</span>(<span class="string">"/"</span>)
-<span class="keyword">def</span> <span class="function">read_root</span>():
-    <span class="keyword">return</span> {<span class="string">"Python"</span>: <span class="string">"on Vercel"</span>}</code></pre>
-                </div>
-            </div>
+        if new_summary:
+            update_session_summary(session_id, new_summary)
 
-            <div class="cards">
-                <div class="card">
-                    <h3>Sample Data</h3>
-                    <p>Access sample JSON data through our REST API. Perfect for testing and development purposes.</p>
-                    <a href="/api/data">Get Data →</a>
-                </div>
-            </div>
-        </main>
-    </body>
-    </html>
-    """
+    return jsonify({
+        "reply": reply,
+        "session_id": session_id,
+        "file_url": file_url,
+        "file_label": file_label,
+    })
+
+
+# --------------------------
+# Standalone Audio / Video / Image endpoints
+# --------------------------
+
+@app.post("/transcribe")
+@require_auth
+def transcribe_route():
+    data = request.get_json() or {}
+    audio_b64 = data.get("audio")
+    filename = data.get("filename", "audio.wav")
+
+    if not audio_b64:
+        return jsonify({"error": "No audio provided."}), 400
+
+    try:
+        audio_bytes = base64.b64decode(_strip_data_url_prefix(audio_b64))
+    except Exception:
+        return jsonify({"error": "Invalid audio data."}), 400
+
+    text = transcribe_audio_whisper(audio_bytes, filename)
+    if text is None:
+        return jsonify({"error": "Transcription failed. Please try again."}), 503
+
+    return jsonify({"text": text})
+
+
+@app.post("/tts")
+@require_auth
+def tts_route():
+    data = request.get_json() or {}
+    text = (data.get("text") or "").strip()
+    voice = data.get("voice", ORPHEUS_DEFAULT_VOICE)
+
+    if not text:
+        return jsonify({"error": "No text provided."}), 400
+
+    audio_url = generate_speech_orpheus(text, voice)
+    if not audio_url:
+        return jsonify({"error": "Speech generation failed. Please try again."}), 503
+
+    return jsonify({"audio_url": audio_url})
+
+
+@app.post("/generate-image")
+@require_auth
+def generate_image_route():
+    data = request.get_json() or {}
+    prompt = (data.get("prompt") or "").strip()
+
+    if not prompt:
+        return jsonify({"error": "No prompt provided."}), 400
+
+    image_url = generate_image(prompt)
+    if not image_url:
+        return jsonify({
+            "error": "Image generation is temporarily unavailable. "
+                     "Please try again shortly."
+        }), 503
+
+    return jsonify({"image_url": image_url})
+
+
+@app.post("/edit-image")
+@require_auth
+def edit_image_route():
+    data = request.get_json() or {}
+    prompt = (data.get("prompt") or "").strip()
+    image_b64 = data.get("image")
+    strength = data.get("strength", 0.75)
+
+    if not prompt:
+        return jsonify({"error": "No prompt provided."}), 400
+    if not image_b64:
+        return jsonify({"error": "No image provided."}), 400
+
+    try:
+        strength = float(strength)
+    except (TypeError, ValueError):
+        strength = 0.75
+    strength = max(0.0, min(1.0, strength))
+
+    try:
+        image_bytes = base64.b64decode(_strip_data_url_prefix(image_b64))
+    except Exception:
+        return jsonify({"error": "Invalid image data."}), 400
+
+    edited_url = generate_image_edit_cloudflare(prompt, image_bytes, strength)
+    if not edited_url:
+        return jsonify({
+            "error": "Image editing is temporarily unavailable. "
+                     "Please try again shortly."
+        }), 503
+
+    return jsonify({"image_url": edited_url})
+
+
+@app.post("/generate-video")
+@require_auth
+def generate_video_route():
+    data = request.get_json() or {}
+    prompt = (data.get("prompt") or "").strip()
+
+    if not prompt:
+        return jsonify({"error": "No prompt provided."}), 400
+
+    video_url = generate_video_cogvideox(prompt)
+    if not video_url:
+        return jsonify({
+            "error": "Video generation is temporarily unavailable "
+                     "(the free community queue may be busy or down). "
+                     "Please try again shortly."
+        }), 503
+
+    return jsonify({"video_url": video_url})
+
+
+# ==========================
+# Misc Routes
+# ==========================
+
+@app.get("/me")
+@require_auth
+def me():
+    return jsonify({
+        "id": request.user["id"],
+        "username": request.user["name"]
+    })
+
+
+# ==========================
+# Start Server (local dev only — Vercel imports `app` directly via
+# api/index.py and never runs this block)
+# ==========================
+
+if __name__ == "__main__":
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 5000)),
+        debug=True
+    )
