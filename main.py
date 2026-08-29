@@ -1,6 +1,6 @@
 import os
 import secrets
-import pycryptodome
+from Crypto.Protocol.KDF import bcrypt, bcrypt_check
 import re
 import zipfile
 import random
