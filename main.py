@@ -396,10 +396,8 @@ def create_user(name, email, password):
         conn.close()
         return None, "Email already exists."
 
-    hashed = bcrypt.hashpw(
-        password.encode(),
-        bcrypt.gensalt()
-    ).decode()
+    hashed_bytes = bcrypt(password.encode('utf-8'), 12)
+hashed = hashed_bytes.decode('utf-8')
 
     result = conn.execute(
         """
