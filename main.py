@@ -1,6 +1,6 @@
 import os
 import secrets
-import bcrypt
+import pycryptodome
 import re
 import zipfile
 import random
