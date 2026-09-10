@@ -186,7 +186,7 @@ def upload_to_supabase_storage(file_bytes, storage_path, content_type="applicati
 # ==========================
 
 SYSTEM_PROMPT = """
-You are IlmCoreAI.
+You are ChatExAi.
 
 Your owner and creator is Taha Bilal.
 
