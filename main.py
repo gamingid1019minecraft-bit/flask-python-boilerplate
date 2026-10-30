@@ -234,7 +234,34 @@ def get_client_for_provider(provider):
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
-CORS(app)
+
+# CORS: allow the frontend (and any origin) to call this backend.
+CORS(
+    app,
+    resources={r"/*": {"origins": "*"}},
+    allow_headers=["Content-Type", "Authorization", "X-API-Key"],
+    methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    supports_credentials=False,
+    max_age=86400,
+)
+
+@app.after_request
+def _ensure_cors_headers(response):
+    # Safety net: guarantees CORS headers even if a route or middleware
+    # returned before flask-cors could inject them (this was why the
+    # /auth/google preflight was failing with "No Access-Control-Allow-Origin").
+    origin = request.headers.get("Origin")
+    if origin:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Vary"] = "Origin"
+        if request.method == "OPTIONS":
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+            response.headers["Access-Control-Allow-Headers"] = (
+                request.headers.get("Access-Control-Request-Headers")
+                or "Content-Type, Authorization, X-API-Key"
+            )
+            response.headers["Access-Control-Max-Age"] = "86400"
+    return response
 
 print("🤖 ChatEx AI Started!")
 
