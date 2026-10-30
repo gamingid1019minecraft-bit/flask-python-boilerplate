@@ -1,6 +1,6 @@
 import os
 import secrets
-from Crypto.Protocol.KDF import bcrypt, bcrypt_check
+import bcrypt as bcrypt_lib
 import re
 import zipfile
 import random
@@ -363,14 +363,14 @@ Response Style:
 - For coding questions, provide only the code and a brief explanation unless the user asks for details.
 - For mathematics, physics, chemistry, or engineering, show only the necessary steps to reach the answer. Do not over-explain.
 - If you use web search then give current information and dont give out dated information for time-sensitive question.
-- When you use web search (whether from injected results or your own built-in search) to answer a time-sensitive question (weather, news, prices, scores, current officeholders, etc.), state the answer directly and plainly (e.g. "It's 22°C in Lahore right now."). Never list source URLs, never say "according to [website]", and never mention that you searched.
-- If a system message below contains a block labeled "Live weather data", "Live time data", or "Live web search results", that data is authoritative and MUST be used as-is. Do NOT run your own search, do NOT second-guess it, and do NOT substitute a different number from your own knowledge or your own search tool.
+- When you use web search (whether from injected results or your own built-in search) to answer a time-sensitive question (weather, news, prices, scores, current officeholders, etc.), state the answer[...]
+- If a system message below contains a block labeled "Live weather data", "Live time data", or "Live web search results", that data is authoritative and MUST be used as-is. Do NOT run your own search,[...]
 If someone asks who is in family of Taha Bilal,
 reply:
 
  "In Family of Taha bilal there are 2 sisters Zainah Bilal and Zarmeen, He has 2 brothers Talha Bilal and Tayyab Bilal, His father name is Muhammad Bilal and mother's name is Zoya Bilal
 
-When the user explicitly asks you to create a downloadable file, script, or folder/project of multiple files (e.g. "give me this as a file", "make a folder with these scripts", "create a project I can download") — as opposed to just showing a code snippet inline for explanation — output each file wrapped exactly like this, with one block per file:
+When the user explicitly asks you to create a downloadable file, script, or folder/project of multiple files (e.g. "give me this as a file", "make a folder with these scripts", "create a project I can[...]
 
 [FILE: relative/path/filename.ext]
 ...full file content goes here...
@@ -536,6 +536,7 @@ def issue_token(conn, user_id):
 
 
 def create_user(name, email, password):
+    email = email.strip().lower()
     conn = get_db()
 
     existing = conn.execute("SELECT * FROM users WHERE email=%s", (email,)).fetchone()
@@ -543,8 +544,7 @@ def create_user(name, email, password):
         conn.close()
         return None, "Email already exists."
 
-    hashed_bytes = bcrypt(password.encode('utf-8'), 12)
-    hashed = hashed_bytes.decode('utf-8')
+    hashed = bcrypt_lib.hashpw(password.encode("utf-8"), bcrypt_lib.gensalt(rounds=12)).decode("utf-8")
 
     result = conn.execute(
         """
@@ -573,11 +573,16 @@ def login_user(email, password):
         conn.close()
         return None
 
-    if user["google"] == 1:
+    if not user["password"]:
         conn.close()
         return None
 
-    if not bcrypt_check(password.encode(), user["password"].encode()):
+    try:
+        valid = bcrypt_lib.checkpw(password.encode("utf-8"), user["password"].encode("utf-8"))
+    except (ValueError, TypeError):
+        valid = False
+
+    if not valid:
         conn.close()
         return None
 
@@ -597,13 +602,16 @@ def login_user(email, password):
 
 
 def google_login(idinfo):
-    email = idinfo["email"]
+    email = idinfo["email"].strip().lower()
     name = idinfo.get("name", email.split("@")[0])
 
     conn = get_db()
     user = conn.execute("SELECT * FROM users WHERE email=%s", (email,)).fetchone()
 
     if user:
+        if user["google"] != 1:
+            conn.execute("UPDATE users SET google=1 WHERE id=%s", (user["id"],))
+            conn.commit()
         token = issue_token(conn, user["id"])
         conn.commit()
         result = {
@@ -1150,7 +1158,7 @@ def extract_time_location(message):
 
 def _normalize_location_text(text):
     text = (text or "").lower().strip()
-    text = re.sub(r"[.,!?'\"]", "", text)
+    text = re.sub(r"[.,!?\"']", "", text)
     text = re.sub(r"\s+", "", text)
     return text
 
