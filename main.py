@@ -235,7 +235,6 @@ def get_client_for_provider(provider):
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
 
-# CORS: allow the frontend (and any origin) to call this backend.
 CORS(
     app,
     resources={r"/*": {"origins": "*"}},
@@ -247,9 +246,6 @@ CORS(
 
 @app.after_request
 def _ensure_cors_headers(response):
-    # Safety net: guarantees CORS headers even if a route or middleware
-    # returned before flask-cors could inject them (this was why the
-    # /auth/google preflight was failing with "No Access-Control-Allow-Origin").
     origin = request.headers.get("Origin")
     if origin:
         response.headers["Access-Control-Allow-Origin"] = origin
