@@ -1,22 +1,24 @@
 import os
 import secrets
 import re
+import time
 import zipfile
-import random
 import tempfile
-import urllib.parse
+import hashlib
 import requests as http_requests
-from datetime import datetime
+from datetime import datetime, timezone
 import uuid
 import base64
 import io
 from functools import wraps
 import pytz
 
+import bcrypt as bcrypt_lib
 import psycopg2
 import psycopg2.extras
+from psycopg2 import errors as pg_errors
 
-from flask import Flask, request, jsonify, g, send_from_directory
+from flask import Flask, request, jsonify, send_from_directory
 from flask_cors import CORS
 from dotenv import load_dotenv
 from groq import Groq
@@ -50,6 +52,15 @@ SUPABASE_DB_PASSWORD = os.getenv("SUPABASE_DB_PASSWORD")
 SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").rstrip("/")
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
 SUPABASE_STORAGE_BUCKET = os.getenv("SUPABASE_STORAGE_BUCKET", "chatex-media")
+
+# The system prompt tells the model never to list source URLs, so by default
+# we do not append a "Sources" block. Set SHOW_SOURCES=1 to turn it back on.
+SHOW_SOURCES = os.getenv("SHOW_SOURCES", "0") == "1"
+
+# Total time budget for walking the model fallback chain (seconds), and the
+# per-request timeout for each provider call.
+MODEL_TIME_BUDGET = float(os.getenv("MODEL_TIME_BUDGET", "40"))
+PROVIDER_TIMEOUT = float(os.getenv("PROVIDER_TIMEOUT", "25"))
 
 if not GOOGLE_CLIENT_ID:
     print("⚠️ GOOGLE_CLIENT_ID not set.")
@@ -96,6 +107,12 @@ together_client = (
         base_url="https://api.together.xyz/v1",
     ) if TOGETHER_API_KEY else None
 )
+
+
+def utcnow_iso():
+    """UTC timestamp that always has microseconds, so string sorting is reliable."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")
+
 
 # ==========================
 # Model Fallback Chains
@@ -212,77 +229,11 @@ def get_client_for_provider(provider):
 
 
 # ==========================
-# Cloudflare Workers AI
-# ==========================
-
-CF_ACCOUNT_URL = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
-
-CF_TEXT2IMG_MODELS = [
-    "@cf/black-forest-labs/flux-1-schnell",
-    "@cf/bytedance/stable-diffusion-xl-lightning",
-    "@cf/stabilityai/stable-diffusion-xl-base-1.0",
-    "@cf/lykon/dreamshaper-8-lcm",
-]
-
-
-def _cf_run(model: str, payload: dict, timeout: int = 60):
-    if not (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN):
-        print(f"_cf_run({model}): Cloudflare credentials not set, skipping")
-        return None
-
-    url = CF_ACCOUNT_URL.format(account_id=CLOUDFLARE_ACCOUNT_ID, model=model)
-    try:
-        resp = http_requests.post(
-            url,
-            headers={"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}"},
-            json=payload,
-            timeout=timeout,
-        )
-        if resp.status_code != 200:
-            print(f"_cf_run({model}): HTTP {resp.status_code} — {resp.text[:300]}")
-            return None
-
-        ctype = resp.headers.get("Content-Type", "")
-        if ctype.startswith("image/") or ctype.startswith("audio/") or ctype == "application/octet-stream":
-            return resp.content
-
-        try:
-            data = resp.json()
-        except Exception:
-            return resp.content
-
-        if isinstance(data, dict):
-            if not data.get("success", True):
-                print(f"_cf_run({model}): API failure — {data.get('errors')}")
-                return None
-            result = data.get("result") or {}
-            if isinstance(result, dict) and result.get("image"):
-                return base64.b64decode(result["image"])
-            if isinstance(result, str):
-                return base64.b64decode(result)
-
-        return resp.content
-    except Exception as e:
-        print(f"_cf_run({model}) failed:", e)
-        return None
-
-
-def _save_image_bytes(image_bytes, ext="jpg", content_type="image/jpeg"):
-    filename = f"{uuid.uuid4().hex[:12]}.{ext}"
-    storage_url = upload_to_supabase_storage(image_bytes, f"images/{filename}", content_type)
-    if storage_url:
-        return storage_url
-    filepath = os.path.join(GENERATED_IMAGES_DIR, filename)
-    with open(filepath, "wb") as f:
-        f.write(image_bytes)
-    return f"{BACKEND_BASE_URL}/generated_images/{filename}"
-
-
-# ==========================
 # Flask
 # ==========================
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
 CORS(app)
 
 print("🤖 ChatEx AI Started!")
@@ -322,6 +273,83 @@ def upload_to_supabase_storage(file_bytes, storage_path, content_type="applicati
     except Exception as e:
         print("upload_to_supabase_storage failed:", e)
         return None
+
+
+# ==========================
+# Cloudflare Workers AI
+# ==========================
+
+CF_ACCOUNT_URL = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
+
+CF_TEXT2IMG_MODELS = [
+    "@cf/black-forest-labs/flux-1-schnell",
+    "@cf/bytedance/stable-diffusion-xl-lightning",
+    "@cf/stabilityai/stable-diffusion-xl-base-1.0",
+    "@cf/lykon/dreamshaper-8-lcm",
+]
+
+
+def _cf_run(model: str, payload: dict, timeout: int = 60):
+    """Runs a Cloudflare model that returns media. Returns raw bytes or None."""
+    if not (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN):
+        print(f"_cf_run({model}): Cloudflare credentials not set, skipping")
+        return None
+
+    url = CF_ACCOUNT_URL.format(account_id=CLOUDFLARE_ACCOUNT_ID, model=model)
+    try:
+        resp = http_requests.post(
+            url,
+            headers={"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}"},
+            json=payload,
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            print(f"_cf_run({model}): HTTP {resp.status_code} — {resp.text[:300]}")
+            return None
+
+        ctype = resp.headers.get("Content-Type", "")
+        if ctype.startswith("image/") or ctype.startswith("audio/") or ctype == "application/octet-stream":
+            return resp.content
+
+        try:
+            data = resp.json()
+        except Exception:
+            return resp.content
+
+        if isinstance(data, dict):
+            if not data.get("success", True):
+                print(f"_cf_run({model}): API failure — {data.get('errors')}")
+                return None
+            result = data.get("result") or {}
+            try:
+                if isinstance(result, dict):
+                    if result.get("image"):
+                        return base64.b64decode(result["image"])
+                    if result.get("audio"):
+                        return base64.b64decode(result["audio"])
+                if isinstance(result, str) and result:
+                    return base64.b64decode(result)
+            except Exception as e:
+                print(f"_cf_run({model}): could not decode media:", e)
+                return None
+
+        print(f"_cf_run({model}): response contained no media")
+        return None
+    except Exception as e:
+        print(f"_cf_run({model}) failed:", e)
+        return None
+
+
+def _save_image_bytes(image_bytes, ext="jpg", content_type="image/jpeg"):
+    filename = f"{uuid.uuid4().hex[:12]}.{ext}"
+    storage_url = upload_to_supabase_storage(image_bytes, f"images/{filename}", content_type)
+    if storage_url:
+        return storage_url
+    filepath = os.path.join(GENERATED_IMAGES_DIR, filename)
+    with open(filepath, "wb") as f:
+        f.write(image_bytes)
+    return f"{BACKEND_BASE_URL}/generated_images/{filename}"
+
 
 # ==========================
 # System Prompt
@@ -367,7 +395,7 @@ Response Style:
 If someone asks who is in family of Taha Bilal,
 reply:
 
- "In Family of Taha bilal there are 2 sisters Zainah Bilal and Zarmeen, He has 2 brothers Talha Bilal and Tayyab Bilal, His father name is Muhammad Bilal and mother's name is Zoya Bilal
+"In Family of Taha bilal there are 2 sisters Zainah Bilal and Zarmeen, He has 2 brothers Talha Bilal and Tayyab Bilal, His father name is Muhammad Bilal and mother's name is Zoya Bilal"
 
 When the user explicitly asks you to create a downloadable file, script, or folder/project of multiple files (e.g. "give me this as a file", "make a folder with these scripts", "create a project I can download") — as opposed to just showing a code snippet inline for explanation — output each file wrapped exactly like this, with one block per file:
 
@@ -378,10 +406,15 @@ When the user explicitly asks you to create a downloadable file, script, or fold
 Rules for these blocks:
 - Use the exact tag format above, including the square brackets and the colon after FILE.
 - One [FILE: ...][/FILE] pair per file. For a folder with multiple files, output multiple blocks, using forward-slash paths (e.g. "src/index.js", "README.md") to indicate subfolders.
+- Do NOT wrap the file content in markdown code fences inside the block.
 - Only use this format when the user wants an actual file/folder they can download — for a quick code example or explanation, just use a normal fenced code block instead.
 - You can still write a short, friendly sentence before and/or after the blocks (e.g. "Here's your project:"), but keep it brief — the files are the main deliverable.
 """
 
+
+# ==========================
+# Database
+# ==========================
 
 class _PGCursorWrapper:
     def __init__(self, cursor):
@@ -411,8 +444,27 @@ class _PGConn:
     def commit(self):
         self._conn.commit()
 
+    def rollback(self):
+        self._conn.rollback()
+
     def close(self):
-        self._conn.close()
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+
+    # `with get_db() as conn:` always closes the connection, even on errors.
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is not None:
+                self._conn.rollback()
+        except Exception:
+            pass
+        self.close()
+        return False
 
 
 def get_db():
@@ -423,103 +475,117 @@ def get_db():
         user=SUPABASE_DB_USER,
         password=SUPABASE_DB_PASSWORD,
         sslmode="require",
+        connect_timeout=10,
     )
     return _PGConn(pg_conn)
 
 
 def init_db():
-    conn = get_db()
+    with get_db() as conn:
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS users(
+            id SERIAL PRIMARY KEY,
+            name TEXT NOT NULL,
+            email TEXT UNIQUE NOT NULL,
+            password TEXT,
+            token TEXT,
+            google INTEGER DEFAULT 0
+        )
+        """)
 
-    conn.execute("""
-    CREATE TABLE IF NOT EXISTS users(
-        id SERIAL PRIMARY KEY,
-        name TEXT NOT NULL,
-        email TEXT UNIQUE NOT NULL,
-        password TEXT,
-        token TEXT,
-        google INTEGER DEFAULT 0
-    )
-    """)
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS chat_history(
+            id TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            session_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            timestamp TEXT NOT NULL
+        )
+        """)
 
-    conn.execute("""
-    CREATE TABLE IF NOT EXISTS chat_history(
-        id TEXT PRIMARY KEY,
-        user_id INTEGER NOT NULL REFERENCES users(id),
-        session_id TEXT NOT NULL,
-        role TEXT NOT NULL,
-        content TEXT NOT NULL,
-        timestamp TEXT NOT NULL
-    )
-    """)
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS sessions(
+            id TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            title TEXT,
+            summary TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """)
 
-    conn.execute("""
-    CREATE TABLE IF NOT EXISTS sessions(
-        id TEXT PRIMARY KEY,
-        user_id INTEGER NOT NULL REFERENCES users(id),
-        title TEXT,
-        summary TEXT DEFAULT '',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-    )
-    """)
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS auth_tokens(
+            token TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            created_at TEXT NOT NULL
+        )
+        """)
 
-    conn.execute("""
-    CREATE TABLE IF NOT EXISTS auth_tokens(
-        token TEXT PRIMARY KEY,
-        user_id INTEGER NOT NULL REFERENCES users(id),
-        created_at TEXT NOT NULL
-    )
-    """)
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS api_keys(
+            id TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            name TEXT NOT NULL,
+            key_hash TEXT UNIQUE NOT NULL,
+            key_preview TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            last_used_at TEXT,
+            revoked INTEGER DEFAULT 0
+        )
+        """)
 
-    conn.execute("""
-    CREATE TABLE IF NOT EXISTS api_keys(
-        id TEXT PRIMARY KEY,
-        user_id INTEGER NOT NULL REFERENCES users(id),
-        name TEXT NOT NULL,
-        key_hash TEXT UNIQUE NOT NULL,
-        key_preview TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        last_used_at TEXT,
-        revoked INTEGER DEFAULT 0
-    )
-    """)
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS api_usage(
+            key_id TEXT NOT NULL,
+            bucket TEXT NOT NULL,
+            count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (key_id, bucket)
+        )
+        """)
 
-    conn.execute("""
-    CREATE TABLE IF NOT EXISTS api_usage(
-        key_id TEXT NOT NULL,
-        bucket TEXT NOT NULL,
-        count INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (key_id, bucket)
-    )
-    """)
+        conn.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS summary TEXT DEFAULT ''")
 
-    conn.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS summary TEXT DEFAULT ''")
+        # Helpful indexes for the most common lookups.
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_history_session ON chat_history(user_id, session_id, timestamp)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, updated_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_auth_tokens_user ON auth_tokens(user_id)")
 
-    conn.commit()
-    conn.close()
+        conn.commit()
 
 
-init_db()
+def migrate_legacy_tokens():
+    with get_db() as conn:
+        existing = conn.execute(
+            "SELECT id, token FROM users WHERE token IS NOT NULL AND token != ''"
+        ).fetchall()
+        now = utcnow_iso()
+        for row in existing:
+            conn.execute(
+                "INSERT INTO auth_tokens(token, user_id, created_at) VALUES (%s, %s, %s) ON CONFLICT (token) DO NOTHING",
+                (row["token"], row["id"], now)
+            )
+        conn.commit()
+
 
 try:
-    conn = get_db()
-    existing = conn.execute(
-        "SELECT id, token FROM users WHERE token IS NOT NULL AND token != ''"
-    ).fetchall()
-    now = datetime.utcnow().isoformat()
-    for row in existing:
-        conn.execute(
-            "INSERT INTO auth_tokens(token, user_id, created_at) VALUES (%s, %s, %s) ON CONFLICT (token) DO NOTHING",
-            (row["token"], row["id"], now)
-        )
-    conn.commit()
-    conn.close()
+    init_db()
+except Exception as e:
+    print("init_db failed:", e)
+
+try:
+    migrate_legacy_tokens()
 except Exception as e:
     print("auth_tokens migration failed:", e)
 
 # ==========================
 # User Functions
 # ==========================
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+MIN_PASSWORD_LEN = 6
+
 
 def generate_token():
     return secrets.token_hex(32)
@@ -529,119 +595,114 @@ def issue_token(conn, user_id):
     token = generate_token()
     conn.execute(
         "INSERT INTO auth_tokens(token, user_id, created_at) VALUES (%s, %s, %s)",
-        (token, user_id, datetime.utcnow().isoformat())
+        (token, user_id, utcnow_iso())
     )
     return token
 
 
+def _pw_bytes(password):
+    # bcrypt only uses the first 72 bytes (and newer versions raise on longer input).
+    return password.encode("utf-8")[:72]
+
+
 def create_user(name, email, password):
     email = email.strip().lower()
-    conn = get_db()
 
-    existing = conn.execute("SELECT * FROM users WHERE email=%s", (email,)).fetchone()
-    if existing:
-        conn.close()
+    try:
+        with get_db() as conn:
+            existing = conn.execute("SELECT id FROM users WHERE email=%s", (email,)).fetchone()
+            if existing:
+                return None, "Email already exists."
+
+            hashed = bcrypt_lib.hashpw(_pw_bytes(password), bcrypt_lib.gensalt(rounds=12)).decode("utf-8")
+
+            result = conn.execute(
+                """
+                INSERT INTO users(name,email,password,token,google)
+                VALUES(%s,%s,%s,%s,0)
+                RETURNING id
+                """,
+                (name, email, hashed, "")
+            )
+            user_id = result.fetchone()["id"]
+
+            token = issue_token(conn, user_id)
+            conn.commit()
+    except pg_errors.UniqueViolation:
         return None, "Email already exists."
 
-    hashed = bcrypt_lib.hashpw(password.encode("utf-8"), bcrypt_lib.gensalt(rounds=12)).decode("utf-8")
-
-    result = conn.execute(
-        """
-        INSERT INTO users(name,email,password,token,google)
-        VALUES(%s,%s,%s,%s,0)
-        RETURNING id
-        """,
-        (name, email, hashed, "")
-    )
-    user_id = result.fetchone()["id"]
-
-    token = issue_token(conn, user_id)
-    conn.commit()
-
     user = {"id": user_id, "name": name, "email": email}
-    conn.close()
-
     return {"token": token, "user": user}, None
 
 
 def login_user(email, password):
-    conn = get_db()
-    user = conn.execute("SELECT * FROM users WHERE email=%s", (email,)).fetchone()
+    with get_db() as conn:
+        user = conn.execute("SELECT * FROM users WHERE email=%s", (email,)).fetchone()
 
-    if not user:
-        conn.close()
-        return None
+        if not user:
+            return None
 
-    # Google-only accounts have no password set — tell them to use Google.
-    if not user["password"]:
-        conn.close()
-        return None
+        # Google-only accounts have no password set.
+        if not user["password"]:
+            return None
 
-    try:
-        valid = bcrypt_lib.checkpw(password.encode("utf-8"), user["password"].encode("utf-8"))
-    except (ValueError, TypeError):
-        valid = False
+        try:
+            valid = bcrypt_lib.checkpw(_pw_bytes(password), user["password"].encode("utf-8"))
+        except (ValueError, TypeError):
+            valid = False
 
-    if not valid:
-        conn.close()
-        return None
+        if not valid:
+            return None
 
-    token = issue_token(conn, user["id"])
-    conn.commit()
+        token = issue_token(conn, user["id"])
+        conn.commit()
 
-    result = {
-        "token": token,
-        "user": {
-            "id": user["id"],
-            "name": user["name"],
-            "email": user["email"]
+        return {
+            "token": token,
+            "user": {
+                "id": user["id"],
+                "name": user["name"],
+                "email": user["email"]
+            }
         }
-    }
-    conn.close()
-    return result
 
 
 def google_login(idinfo):
     email = idinfo["email"].strip().lower()
-    name = idinfo.get("name", email.split("@")[0])
+    name = idinfo.get("name") or email.split("@")[0]
 
-    conn = get_db()
-    user = conn.execute("SELECT * FROM users WHERE email=%s", (email,)).fetchone()
+    with get_db() as conn:
+        user = conn.execute("SELECT * FROM users WHERE email=%s", (email,)).fetchone()
 
-    if user:
-        # Existing account (local or Google) — mark Google-linked, keep password intact.
-        if user["google"] != 1:
-            conn.execute("UPDATE users SET google=1 WHERE id=%s", (user["id"],))
+        if user:
+            # Existing account (local or Google) — mark Google-linked, keep password intact.
+            if user["google"] != 1:
+                conn.execute("UPDATE users SET google=1 WHERE id=%s", (user["id"],))
+            token = issue_token(conn, user["id"])
             conn.commit()
-        token = issue_token(conn, user["id"])
+            return {
+                "token": token,
+                "user": {"id": user["id"], "name": user["name"], "email": user["email"]}
+            }
+
+        # New Google user — password stays empty (no password login until one is set).
+        result_row = conn.execute(
+            """
+            INSERT INTO users(name,email,password,token,google)
+            VALUES(%s,%s,%s,%s,1)
+            RETURNING id
+            """,
+            (name, email, "", "")
+        )
+        user_id = result_row.fetchone()["id"]
+
+        token = issue_token(conn, user_id)
         conn.commit()
-        result = {
+
+        return {
             "token": token,
-            "user": {"id": user["id"], "name": user["name"], "email": user["email"]}
+            "user": {"id": user_id, "name": name, "email": email}
         }
-        conn.close()
-        return result
-
-    # New Google user — password stays empty (no password login until one is set).
-    result_row = conn.execute(
-        """
-        INSERT INTO users(name,email,password,token,google)
-        VALUES(%s,%s,%s,%s,1)
-        RETURNING id
-        """,
-        (name, email, "", "")
-    )
-    user_id = result_row.fetchone()["id"]
-
-    token = issue_token(conn, user_id)
-    conn.commit()
-
-    result = {
-        "token": token,
-        "user": {"id": user_id, "name": name, "email": email}
-    }
-    conn.close()
-    return result
 
 # ==========================
 # Chat History Functions
@@ -650,114 +711,118 @@ def google_login(idinfo):
 def get_user_from_token(token):
     if not token:
         return None
-    conn = get_db()
-    user = conn.execute(
-        """
-        SELECT users.* FROM users
-        JOIN auth_tokens ON auth_tokens.user_id = users.id
-        WHERE auth_tokens.token = %s
-        """,
-        (token,)
-    ).fetchone()
-    conn.close()
-    return user
+    with get_db() as conn:
+        return conn.execute(
+            """
+            SELECT users.* FROM users
+            JOIN auth_tokens ON auth_tokens.user_id = users.id
+            WHERE auth_tokens.token = %s
+            """,
+            (token,)
+        ).fetchone()
 
 
 def create_session(user_id, title="New conversation"):
     session_id = str(uuid.uuid4())
-    now = datetime.utcnow().isoformat()
+    now = utcnow_iso()
 
-    conn = get_db()
-    conn.execute(
-        "INSERT INTO sessions (id, user_id, title, created_at, updated_at) VALUES (%s, %s, %s, %s, %s)",
-        (session_id, user_id, title, now, now)
-    )
-    conn.commit()
-    conn.close()
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO sessions (id, user_id, title, created_at, updated_at) VALUES (%s, %s, %s, %s, %s)",
+            (session_id, user_id, title, now, now)
+        )
+        conn.commit()
     return session_id
 
 
 def get_sessions(user_id):
-    conn = get_db()
-    sessions = conn.execute(
-        "SELECT * FROM sessions WHERE user_id=%s ORDER BY updated_at DESC",
-        (user_id,)
-    ).fetchall()
-    conn.close()
-    return sessions
+    with get_db() as conn:
+        return conn.execute(
+            "SELECT id, title, created_at, updated_at FROM sessions WHERE user_id=%s ORDER BY updated_at DESC",
+            (user_id,)
+        ).fetchall()
+
+
+def get_session_row(user_id, session_id):
+    with get_db() as conn:
+        return conn.execute(
+            "SELECT * FROM sessions WHERE id=%s AND user_id=%s",
+            (session_id, user_id)
+        ).fetchone()
 
 
 def save_message(user_id, session_id, role, content):
     msg_id = str(uuid.uuid4())
-    timestamp = datetime.utcnow().isoformat()
+    timestamp = utcnow_iso()
 
-    conn = get_db()
-    conn.execute(
-        """
-        INSERT INTO chat_history
-        (id,user_id,session_id,role,content,timestamp)
-        VALUES (%s,%s,%s,%s,%s,%s)
-        """,
-        (msg_id, user_id, session_id, role, content, timestamp)
-    )
-    conn.execute(
-        "UPDATE sessions SET updated_at=%s WHERE id=%s",
-        (timestamp, session_id)
-    )
-    conn.commit()
-    conn.close()
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO chat_history
+            (id,user_id,session_id,role,content,timestamp)
+            VALUES (%s,%s,%s,%s,%s,%s)
+            """,
+            (msg_id, user_id, session_id, role, content, timestamp)
+        )
+        conn.execute(
+            "UPDATE sessions SET updated_at=%s WHERE id=%s",
+            (timestamp, session_id)
+        )
+        conn.commit()
 
 
 def get_chat_history(user_id, session_id, limit=20):
-    conn = get_db()
-    messages = conn.execute(
-        """
-        SELECT role, content FROM chat_history
-        WHERE user_id=%s AND session_id=%s
-        ORDER BY timestamp DESC LIMIT %s
-        """,
-        (user_id, session_id, limit)
-    ).fetchall()
-    conn.close()
+    with get_db() as conn:
+        messages = conn.execute(
+            """
+            SELECT role, content FROM chat_history
+            WHERE user_id=%s AND session_id=%s
+            ORDER BY timestamp DESC LIMIT %s
+            """,
+            (user_id, session_id, limit)
+        ).fetchall()
     return messages[::-1]
 
 
 def get_chat_history_for_display(user_id, session_id, limit=200):
-    conn = get_db()
-    messages = conn.execute(
-        """
-        SELECT role, content, timestamp FROM chat_history
-        WHERE user_id=%s AND session_id=%s
-        ORDER BY timestamp ASC LIMIT %s
-        """,
-        (user_id, session_id, limit)
-    ).fetchall()
-    conn.close()
-    return messages
+    with get_db() as conn:
+        return conn.execute(
+            """
+            SELECT role, content, timestamp FROM chat_history
+            WHERE user_id=%s AND session_id=%s
+            ORDER BY timestamp ASC LIMIT %s
+            """,
+            (user_id, session_id, limit)
+        ).fetchall()
 
 
 def get_session_summary(session_id):
-    conn = get_db()
-    row = conn.execute("SELECT summary FROM sessions WHERE id=%s", (session_id,)).fetchone()
-    conn.close()
+    with get_db() as conn:
+        row = conn.execute("SELECT summary FROM sessions WHERE id=%s", (session_id,)).fetchone()
     if row:
         return row["summary"] or ""
     return ""
 
 
 def update_session_summary(session_id, summary):
-    conn = get_db()
-    conn.execute("UPDATE sessions SET summary=%s WHERE id=%s", (summary, session_id))
-    conn.commit()
-    conn.close()
+    with get_db() as conn:
+        conn.execute("UPDATE sessions SET summary=%s WHERE id=%s", (summary, session_id))
+        conn.commit()
+
+
+def count_session_messages(session_id):
+    with get_db() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) as total FROM chat_history WHERE session_id=%s",
+            (session_id,)
+        ).fetchone()["total"]
 
 
 def delete_session(user_id, session_id):
-    conn = get_db()
-    conn.execute("DELETE FROM chat_history WHERE user_id=%s AND session_id=%s", (user_id, session_id))
-    conn.execute("DELETE FROM sessions WHERE user_id=%s AND id=%s", (user_id, session_id))
-    conn.commit()
-    conn.close()
+    with get_db() as conn:
+        conn.execute("DELETE FROM chat_history WHERE user_id=%s AND session_id=%s", (user_id, session_id))
+        conn.execute("DELETE FROM sessions WHERE user_id=%s AND id=%s", (user_id, session_id))
+        conn.commit()
 
 
 def create_chat_summary(messages):
@@ -769,8 +834,9 @@ def create_chat_summary(messages):
             messages=messages,
             temperature=0.2,
             max_tokens=600,
+            timeout=PROVIDER_TIMEOUT,
         )
-        return response.choices[0].message.content
+        return response.choices[0].message.content or ""
     except Exception as e:
         print("create_chat_summary failed:", e)
         return ""
@@ -778,6 +844,11 @@ def create_chat_summary(messages):
 # ==========================
 # Auth Decorator
 # ==========================
+
+def _json_body():
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
 
 def require_auth(f):
     @wraps(f)
@@ -787,7 +858,7 @@ def require_auth(f):
             return jsonify({"error": "Authentication required"}), 401
         if token.startswith('Bearer '):
             token = token[7:]
-        user = get_user_from_token(token)
+        user = get_user_from_token(token.strip())
         if not user:
             return jsonify({"error": "Invalid or expired token"}), 401
         request.user = user
@@ -820,8 +891,11 @@ def extract_text_from_binary(name, mime, base64_str):
 
     if lower_name.endswith(".pdf") or mime == "application/pdf":
         try:
-            import PyPDF2
-            reader = PyPDF2.PdfReader(io.BytesIO(raw))
+            try:
+                from pypdf import PdfReader
+            except ImportError:
+                from PyPDF2 import PdfReader
+            reader = PdfReader(io.BytesIO(raw))
             pages_text = [page.extract_text() or "" for page in reader.pages]
             return "\n".join(pages_text).strip()
         except Exception as e:
@@ -873,6 +947,8 @@ def build_folder_context(folder):
     lines = [f"\n\n--- Attached folder: {name} ({len(files)} file(s)) ---"]
 
     for i, f in enumerate(files):
+        if not isinstance(f, dict):
+            continue
         path = f.get("path") or f.get("name", "file")
         ftype = f.get("type")
         content = f.get("content", "") or ""
@@ -893,7 +969,7 @@ def build_folder_context(folder):
 # Reasoning cleanup
 # ==========================
 
-THINK_BLOCK_RE = re.compile(r", re.DOTALL | re.IGNORECASE)
+THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 UNCLOSED_THINK_RE = re.compile(r"<think>.*", re.DOTALL | re.IGNORECASE)
 
 
@@ -953,17 +1029,15 @@ def format_sources(urls):
 # ==========================
 
 _WEATHER_QUERY_RE = re.compile(
-    r"(?:weather|temperature|temp|feels? like|forecast)\s*(?:like\s*)?"
+    r"(?:weather|temperature|temp|feels?\s+like|forecast)\s*(?:like\s*)?"
+    r"(?:(?:today|tonight|tomorrow|now|right\s+now|currently)\s*)?"
     r"(?:in|at|for)\s+(?P<loc>[a-zA-Z\s,.'-]+?)\s*[\?\.!]*$",
     re.IGNORECASE,
 )
-
-
-def detect_weather_query(message):
-    if not message:
-        return False
-    text = message.lower()
-    return any(kw in text for kw in ("weather", "temperature", "temp ", "forecast", "feels like"))
+_WEATHER_WORD_RE = re.compile(r"\b(?:weather|forecast)\b", re.IGNORECASE)
+_TEMP_WORD_RE = re.compile(r"\b(?:temperature|temp|feels?\s+like)\b", re.IGNORECASE)
+_WEATHER_CONTEXT_RE = re.compile(r"\b(?:outside|today|tonight|right\s+now|currently|now)\b", re.IGNORECASE)
+_TRAILING_TIME_WORDS_RE = re.compile(r"\s+(?:right\s+now|currently|today|tonight|tomorrow|now)\s*$", re.IGNORECASE)
 
 
 def extract_weather_location(message):
@@ -972,9 +1046,22 @@ def extract_weather_location(message):
     m = _WEATHER_QUERY_RE.search(message.strip())
     if m:
         loc = m.group("loc").strip(" ,.")
+        loc = _TRAILING_TIME_WORDS_RE.sub("", loc).strip(" ,.")
         if loc:
             return loc
     return None
+
+
+def detect_weather_query(message):
+    if not message:
+        return False
+    if _WEATHER_WORD_RE.search(message):
+        return True
+    # "temperature" alone is often a science question ("temperature of boiling water"),
+    # so only treat it as weather when there's a place or a "right now"-style hint.
+    if _TEMP_WORD_RE.search(message):
+        return bool(extract_weather_location(message)) or bool(_WEATHER_CONTEXT_RE.search(message))
+    return False
 
 
 def _part_of_day_label(hour):
@@ -1037,7 +1124,7 @@ def geocode_location(location):
             },
             timeout=6,
         ).json()
-        tz_name = fc.get("timezone")
+        tz_name = fc.get("timezone") or place.get("timezone")
 
         return {
             "name": resolved_name,
@@ -1083,13 +1170,26 @@ def get_weather_snapshot(location):
     }
 
 
+# NOTE: in-memory, so on serverless hosts (Vercel) it is only remembered while
+# the same instance stays warm. That's fine for a best-effort follow-up feature.
 _SESSION_LAST_WEATHER_LOCATION = {}
 
-_WEATHER_FOLLOWUP_WORDS = (
+_WEATHER_FOLLOWUP_WORDS = {
     "night", "tonight", "tomorrow", "now", "today", "here", "outside",
     "there", "morning", "evening", "rain", "raining", "hot", "cold",
     "cloudy", "sunny", "humid", "windy",
-)
+}
+
+
+def is_weather_followup_message(session_id, message):
+    if session_id not in _SESSION_LAST_WEATHER_LOCATION:
+        return False
+    if detect_weather_query(message):
+        return False
+    if len(message.split()) > 8:
+        return False
+    words = set(re.findall(r"[a-z']+", message.lower()))
+    return bool(words & _WEATHER_FOLLOWUP_WORDS)
 
 
 def build_weather_context(snapshot):
@@ -1133,9 +1233,17 @@ def build_weather_context(snapshot):
 # ==========================
 # Time
 # ==========================
+# Anchored on purpose: the old pattern fired on any message containing "time"
+# ("sometimes", "time complexity", "timeline"...) and asked for a city.
 
 _TIME_QUERY_RE = re.compile(
-    r"(?:what\s+)?(?:is\s+)?(?:the\s+)?(?:current\s+)?(?:time|clock)\s*(?:is it\s*)?(?:in|at|for)?\s*(?P<loc>[a-zA-Z\s,.'-]+?)\s*[\?\.!]*$",
+    r"^\s*(?:(?:please|can you|could you|tell me)\s+)*"
+    r"(?:what(?:'s|\s+is)?\s+(?:the\s+)?(?:current\s+|local\s+)?time(?:\s+is\s+it)?"
+    r"|(?:the\s+)?current\s+time"
+    r"|time\s+now)"
+    r"(?:\s+right\s+now|\s+now)?"
+    r"(?:\s+(?:in|at|for)\s+(?P<loc>[a-zA-Z\s,.'-]+?))?"
+    r"\s*[?.!]*\s*$",
     re.IGNORECASE,
 )
 
@@ -1143,16 +1251,16 @@ _TIME_QUERY_RE = re.compile(
 def detect_time_query(message):
     if not message:
         return False
-    text = message.lower()
-    return any(kw in text for kw in ("time", "clock", "what time", "current time"))
+    return bool(_TIME_QUERY_RE.match(message))
 
 
 def extract_time_location(message):
     if not message:
         return None
-    m = _TIME_QUERY_RE.search(message.strip())
-    if m:
+    m = _TIME_QUERY_RE.match(message)
+    if m and m.group("loc"):
         loc = m.group("loc").strip(" ,.")
+        loc = _TRAILING_TIME_WORDS_RE.sub("", loc).strip(" ,.")
         if loc:
             return loc
     return None
@@ -1199,11 +1307,18 @@ _CITY_TIMEZONE_FALLBACK = {
 
 
 def _resolve_via_fallback_map(normalized_loc):
+    if not normalized_loc:
+        return None
+    # Exact match first, so short inputs don't match random cities by substring.
+    if normalized_loc in _CITY_TIMEZONE_FALLBACK:
+        return _CITY_TIMEZONE_FALLBACK[normalized_loc]
+    if len(normalized_loc) < 4:
+        return None
     for city, tz in _CITY_TIMEZONE_FALLBACK.items():
         if city in normalized_loc or normalized_loc in city:
             return tz
     for tz in pytz.all_timezones:
-        if normalized_loc and normalized_loc in tz.lower().replace("_", "").replace("/", ""):
+        if normalized_loc in tz.lower().replace("_", "").replace("/", ""):
             return tz
     return None
 
@@ -1261,24 +1376,30 @@ def build_time_context(time_data):
 
 _SEARCH_KEYWORDS = (
     "weather", "temperature", "forecast", "climate today",
-    "news", "headline", "breaking",
+    "news", "headline", "headlines", "breaking",
     "today", "current", "currently", "right now", "happening now", "latest",
     "score", "match result", "who won",
     "price of", "stock price", "exchange rate", "worth today",
     "what year is it", "what's the date", "what is the date", "what day is it",
     "election", "president of", "prime minister of", "ceo of",
-    "live",
+    "live score", "live scores", "live match",
     "check web", "check the web", "check online", "search web", "search the web",
     "search online", "search it up", "look it up", "look this up", "google it",
     "google this", "browse the internet", "browse the web",
+)
+
+# Word-boundary matching: the old substring check matched "live" inside
+# "deliver"/"alive", "score" inside "scoreboard", etc.
+_SEARCH_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(k) for k in _SEARCH_KEYWORDS) + r")\b",
+    re.IGNORECASE,
 )
 
 
 def detect_needs_search(message):
     if not message:
         return False
-    text = message.lower()
-    return any(kw in text for kw in _SEARCH_KEYWORDS)
+    return bool(_SEARCH_RE.search(message))
 
 
 def _run_ddgs_query(query, max_results, timelimit):
@@ -1295,6 +1416,7 @@ def _run_ddgs_query(query, max_results, timelimit):
 
 
 def perform_web_search(query, max_results=5, timelimit="d"):
+    query = (query or "")[:200]
     for tl in (timelimit, "w", None):
         try:
             results = _run_ddgs_query(query, max_results, tl)
@@ -1328,37 +1450,25 @@ def build_search_context(results):
 # ==========================
 # Intent Detection — Image Generation
 # ==========================
+# The old "fallback" pattern treated ANY "create/make/generate <something>" as an
+# image request ("generate a random number", "create a REST API", "make me a
+# sandwich" all produced images). Generation now needs an explicit image noun,
+# "draw ...", or the generateImage flag sent by the frontend.
 
 _IMAGE_NOUN = r"(?:image|picture|photo|illustration|artwork|drawing|painting|wallpaper|logo|sketch|graphic|icon|poster|avatar|thumbnail|portrait|scene)"
 _IMAGE_VERB = r"(?:generate|create|make|draw|design|paint|render|produce)"
 
 _IMAGE_GEN_RE_EXPLICIT = re.compile(
     rf"^(?:please\s+|can you\s+|could you\s+)*{_IMAGE_VERB}\s+(?:me\s+|us\s+)?(?:an?\s+)?"
-    rf"{_IMAGE_NOUN}s?\s*(?:of|for|showing|depicting|about)?\s*(.*)",
-    re.IGNORECASE,
+    rf"{_IMAGE_NOUN}s?\b\s*(?:of|for|showing|depicting|about)?\s*(.*)",
+    re.IGNORECASE | re.DOTALL,
 )
 
 _IMAGE_GEN_RE_DRAW = re.compile(
     r"^(?:please\s+|can you\s+|could you\s+)*draw\s+(?:me\s+|us\s+)?(.*)",
-    re.IGNORECASE,
+    re.IGNORECASE | re.DOTALL,
 )
 _DRAW_IDIOM_STARTS = ("a conclusion", "the line", "attention", "a blank", "a comparison", "a parallel", "a distinction")
-
-_IMAGE_GEN_RE_FALLBACK = re.compile(
-    rf"^(?:please\s+|can you\s+|could you\s+)*{_IMAGE_VERB}\s+(?:me\s+|us\s+)?(?:an?\s+)?(.*)",
-    re.IGNORECASE,
-)
-
-_NON_IMAGE_SUBJECT_STARTS = (
-    "plan", "list", "file", "folder", "project", "website", "site", "app",
-    "code", "script", "function", "class", "account", "table", "spreadsheet",
-    "document", "presentation", "slide", "report", "email", "essay", "story",
-    "poem", "song", "playlist", "joke", "summary", "outline", "schedule",
-    "budget", "recipe", "quiz", "resume", "cv", "letter", "invoice",
-    "database", "api", "form", "survey", "chart", "graph", "sound",
-    "video", "note", "checklist", "backup", "copy", "change",
-    "decision", "difference", "exception", "sense", "sure", "use of",
-)
 
 
 def detect_image_prompt(message):
@@ -1376,38 +1486,22 @@ def detect_image_prompt(message):
         if subject and not subject.lower().startswith(_DRAW_IDIOM_STARTS):
             return subject
 
-    m = _IMAGE_GEN_RE_FALLBACK.match(text)
-    if m:
-        subject = m.group(1).strip()
-        if subject and not subject.lower().startswith(_NON_IMAGE_SUBJECT_STARTS):
-            return subject
-
     return None
 
 
 # ==========================
 # Intent Detection — Image EDIT (strict)
 # ==========================
-# Only returns True when the user is clearly asking to MODIFY the image.
-# Questions like "what's in it", "describe this", "who is this" fall
-# through to vision analysis.
+# Only True when the user clearly asks to MODIFY the attached image.
+# The old rule treated any message of <= 8 words containing a verb like
+# "make"/"give"/"add" as an edit ("give me a summary" would edit the image).
 
-_EDIT_VERBS = (
-    "edit", "change", "modify", "alter", "transform", "convert",
-    "make", "turn", "add", "remove", "delete", "erase", "replace",
-    "swap", "put", "insert", "overlay", "apply", "give",
-    "colorize", "recolor", "restyle", "redraw", "redesign",
-    "cartoonify", "sketch", "paint", "anime", "stylize",
-)
+def _phrase_regex(phrases):
+    return re.compile(r"\b(?:" + "|".join(re.escape(p) for p in phrases) + r")\b", re.IGNORECASE)
 
-_EDIT_TARGETS = (
-    "this", "the image", "the picture", "the photo", "it",
-    "the background", "the sky", "the color", "the colours",
-)
 
-# Phrases that mean "the user is ASKING about the image, not editing it"
-_VISION_ONLY_PHRASES = (
-    "what's in", "whats in", "what is in", "whats is in",
+_VISION_ONLY_RE = _phrase_regex((
+    "what's in", "whats in", "what is in",
     "what do you see", "what can you see", "what is shown",
     "what's shown", "whats shown",
     "describe", "explain", "tell me about", "read", "identify",
@@ -1415,34 +1509,41 @@ _VISION_ONLY_PHRASES = (
     "how many", "is there", "are there",
     "analyze", "analyse", "interpret",
     "look at", "check", "see if",
+))
+
+_STRONG_EDIT_RE = re.compile(
+    r"\b(?:colori[sz]e|recolou?r|restyle|redraw|redesign|cartoonify|stylize|stylise|inpaint|retouch)\b",
+    re.IGNORECASE,
+)
+
+_EDIT_VERB_RE = _phrase_regex((
+    "edit", "change", "modify", "alter", "transform", "convert",
+    "make", "turn", "add", "remove", "delete", "erase", "replace",
+    "swap", "put", "insert", "overlay", "apply", "paint",
+))
+
+_IMAGE_PART_RE = re.compile(
+    r"\b(?:image|picture|photo|pic|background|sky|colou?rs?|hair|face|clothes|shirt|dress|hat|"
+    r"glasses|filter|style|brightness|contrast|sunset|snow|rain|cartoon|anime|painting|sketch|watermark)\b",
+    re.IGNORECASE,
 )
 
 
 def detect_image_edit_request(message):
-    """
-    Returns True ONLY when the user is asking to MODIFY the attached image.
-    Questions like "what's in it" or "describe this" return False so the
-    message routes to vision analysis instead of image editing.
-    """
+    """True ONLY when the user asks to modify the attached image."""
     if not message:
         return False
 
     text = message.lower().strip()
 
-    # 1. If the message contains a vision-only phrase, it's never an edit
-    if any(phrase in text for phrase in _VISION_ONLY_PHRASES):
+    if _VISION_ONLY_RE.search(text):
         return False
 
-    # 2. Explicit edit patterns like "edit this image", "change the background"
-    if re.search(r"\b(edit|change|modify|alter|transform|convert)\s+(this|the)\s+(picture|image|photo)", text):
+    if _STRONG_EDIT_RE.search(text):
         return True
 
-    # 3. Edit verb + (target or short imperative)
-    if any(verb in text.split() for verb in _EDIT_VERBS):
-        words = text.split()
-        has_target = any(t in text for t in _EDIT_TARGETS)
-        if has_target or len(words) <= 8:
-            return True
+    if _EDIT_VERB_RE.search(text) and _IMAGE_PART_RE.search(text):
+        return True
 
     return False
 
@@ -1450,47 +1551,46 @@ def detect_image_edit_request(message):
 # ==========================
 # Intent Detection — Video
 # ==========================
+# The old "animate ..." pattern turned "animate this div with CSS" into a video
+# request, so only explicit "generate a video of ..." is auto-detected now.
 
 _VIDEO_NOUN = r"(?:video|clip|animation|gif|short film|reel)"
 
 _VIDEO_GEN_RE_EXPLICIT = re.compile(
     rf"^(?:please\s+|can you\s+|could you\s+)*{_IMAGE_VERB}\s+(?:me\s+|us\s+)?(?:an?\s+)?"
-    rf"{_VIDEO_NOUN}s?\s*(?:of|for|showing|depicting|about)?\s*(.*)",
-    re.IGNORECASE,
-)
-
-_VIDEO_GEN_RE_ANIMATE = re.compile(
-    r"^(?:please\s+|can you\s+|could you\s+)*animate\s+(?:me\s+|us\s+)?(.*)",
-    re.IGNORECASE,
+    rf"{_VIDEO_NOUN}s?\b\s*(?:of|for|showing|depicting|about)?\s*(.*)",
+    re.IGNORECASE | re.DOTALL,
 )
 
 
 def detect_video_prompt(message):
     if not message:
         return None
-    text = message.strip()
-
-    m = _VIDEO_GEN_RE_EXPLICIT.match(text)
+    m = _VIDEO_GEN_RE_EXPLICIT.match(message.strip())
     if m and m.group(1).strip():
         return m.group(1).strip()
-
-    m = _VIDEO_GEN_RE_ANIMATE.match(text)
-    if m and m.group(1).strip():
-        return m.group(1).strip()
-
     return None
 
 
 # ==========================
 # Intent Detection — TTS
 # ==========================
+# "say hello" / "read my essay and fix it" used to be sent to text-to-speech.
+# Verb forms now need a colon or a quote ("say: hello", 'read aloud "..."').
 
-_TTS_RE = re.compile(
+_TTS_RE_EXPLICIT = re.compile(
     r"^(?:please\s+|can you\s+|could you\s+)*"
-    r"(?:say|speak|read(?:\s+out)?(?:\s+loud)?|narrate|"
-    r"convert(?:\s+this|\s+that)?\s+to\s+speech|text\s+to\s+speech)"
-    r"\s*[:\-]?\s*(.*)",
-    re.IGNORECASE,
+    r"(?:convert(?:\s+this|\s+that)?\s+to\s+speech|text[\s-]to[\s-]speech)"
+    r"\s*[:\-]?\s*(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_TTS_RE_VERB = re.compile(
+    r"^(?:please\s+|can you\s+|could you\s+)*"
+    r"(?:say|speak|read(?:\s+out)?(?:\s+aloud|\s+loud)?|narrate)"
+    r"(?:\s+(?:this|that))?(?:\s+(?:aloud|out\s+loud))?"
+    r"(?:\s*[:\-]\s*|\s+(?=[\"“']))(.+)$",
+    re.IGNORECASE | re.DOTALL,
 )
 
 
@@ -1498,9 +1598,12 @@ def detect_tts_prompt(message):
     if not message:
         return None
     text = message.strip()
-    m = _TTS_RE.match(text)
-    if m and m.group(1).strip():
-        return m.group(1).strip()
+    for pattern in (_TTS_RE_EXPLICIT, _TTS_RE_VERB):
+        m = pattern.match(text)
+        if m:
+            spoken = m.group(1).strip().strip("\"“”'").strip()
+            if spoken:
+                return spoken
     return None
 
 
@@ -1567,6 +1670,7 @@ def generate_image_inpaint_cloudflare(prompt, image_bytes, mask_bytes):
         return None
     return _save_image_bytes(out_bytes, ext="png", content_type="image/png")
 
+
 NANO_BANANA_MODEL = "gemini-2.5-flash-image"
 NANO_BANANA_URL = (
     f"https://generativelanguage.googleapis.com/v1beta/models/{NANO_BANANA_MODEL}:generateContent"
@@ -1631,6 +1735,7 @@ def transcribe_audio_whisper(audio_bytes, filename="audio.wav"):
         print("transcribe_audio_whisper failed:", e)
         return None
 
+
 ORPHEUS_MODEL = "canopylabs/orpheus-v1-english"
 ORPHEUS_DEFAULT_VOICE = "austin"
 
@@ -1638,6 +1743,10 @@ CF_TTS_MODELS = [
     "@cf/myshell-ai/melotts",
     "@cf/deepgram/aura-1",
 ]
+
+
+def _normalize_voice(voice):
+    return voice if voice in ORPHEUS_VOICES else ORPHEUS_DEFAULT_VOICE
 
 
 def generate_speech_orpheus(text, voice=ORPHEUS_DEFAULT_VOICE):
@@ -1649,7 +1758,7 @@ def generate_speech_orpheus(text, voice=ORPHEUS_DEFAULT_VOICE):
     try:
         response = client.audio.speech.create(
             model=ORPHEUS_MODEL,
-            voice=voice,
+            voice=_normalize_voice(voice),
             input=clean_text,
             response_format="wav",
         )
@@ -1668,14 +1777,22 @@ def generate_speech_orpheus(text, voice=ORPHEUS_DEFAULT_VOICE):
         return None
 
 
-def generate_speech_cloudflare(text, voice="en-US", model="@cf/myshell-ai/melotts"):
+def _cf_tts_payload(model, text):
+    # Each Cloudflare TTS model has its own request shape. The old code sent the
+    # Orpheus voice name (e.g. "austin") as a language code to every model.
+    if "melotts" in model:
+        return {"prompt": text, "lang": "en"}
+    return {"text": text, "speaker": "angus"}
+
+
+def generate_speech_cloudflare(text, model="@cf/myshell-ai/melotts"):
     clean_text = (text or "").strip()
     if not clean_text:
         return None
     if not (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN):
         return None
 
-    audio_bytes = _cf_run(model, {"prompt": clean_text, "lang": voice}, timeout=45)
+    audio_bytes = _cf_run(model, _cf_tts_payload(model, clean_text), timeout=45)
     if not audio_bytes:
         return None
 
@@ -1694,7 +1811,7 @@ def generate_speech(text, voice=ORPHEUS_DEFAULT_VOICE):
     if url:
         return url
     for model in CF_TTS_MODELS:
-        url = generate_speech_cloudflare(text, voice=voice, model=model)
+        url = generate_speech_cloudflare(text, model=model)
         if url:
             print(f"✅ TTS generated via {model}")
             return url
@@ -1749,6 +1866,21 @@ def generate_video_cogvideox(prompt, image_input=None):
 # ==========================
 
 FILE_BLOCK_RE = re.compile(r"\[FILE:\s*(.+?)\s*\]\s*\n?(.*?)\[/FILE\]", re.DOTALL)
+_CODE_FENCE_RE = re.compile(r"^\s*```[^\n]*\n(.*?)\n?```\s*$", re.DOTALL)
+
+
+def _safe_zip_path(raw_path):
+    """Normalises a model-provided path. Drops '', '.', '..' segments and any
+    leading slash/drive so nothing can escape the archive root. (The old
+    re.sub('..'/) approach could be bypassed with '....//'.)"""
+    p = (raw_path or "").strip().replace("\\", "/")
+    parts = [seg for seg in p.split("/") if seg not in ("", ".", "..") and ":" not in seg]
+    return "/".join(parts)
+
+
+def _strip_code_fence(content):
+    m = _CODE_FENCE_RE.match(content)
+    return m.group(1) if m else content
 
 
 def extract_and_package_files(reply_text):
@@ -1760,25 +1892,29 @@ def extract_and_package_files(reply_text):
     zip_filename = f"{zip_id}.zip"
     zip_path = os.path.join(GENERATED_FILES_DIR, zip_filename)
 
+    written_paths = []
     try:
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
             for raw_path, content in matches:
-                safe_path = raw_path.strip().lstrip("/\\")
-                safe_path = re.sub(r"\.\.[/\\]", "", safe_path)
+                safe_path = _safe_zip_path(raw_path)
                 if not safe_path:
                     continue
-                zf.writestr(safe_path, content)
+                zf.writestr(safe_path, _strip_code_fence(content))
+                written_paths.append(safe_path)
     except Exception as e:
         print("Failed to package generated files:", e)
+        return reply_text, None, None
+
+    if not written_paths:
         return reply_text, None, None
 
     cleaned_reply = FILE_BLOCK_RE.sub("", reply_text)
     cleaned_reply = re.sub(r"\n{3,}", "\n\n", cleaned_reply).strip()
     if not cleaned_reply:
-        file_count = len(matches)
+        file_count = len(written_paths)
         cleaned_reply = f"📁 Ready — {file_count} file{'s' if file_count != 1 else ''} below."
 
-    file_label = "project.zip" if len(matches) > 1 else (matches[0][0].split("/")[-1] or "file.txt")
+    file_label = "project.zip" if len(written_paths) > 1 else (written_paths[0].split("/")[-1] or "file.txt")
 
     with open(zip_path, "rb") as f:
         zip_bytes = f.read()
@@ -1827,13 +1963,17 @@ def serve_generated_video(filename):
 
 @app.post("/auth/register")
 def register():
-    data = request.get_json() or {}
-    name = data.get("name", "").strip()
-    email = data.get("email", "").strip().lower()
-    password = data.get("password", "")
+    data = _json_body()
+    name = str(data.get("name") or "").strip()[:100]
+    email = str(data.get("email") or "").strip().lower()
+    password = str(data.get("password") or "")
 
     if not name or not email or not password:
         return jsonify({"error": "Please fill all fields."}), 400
+    if not _EMAIL_RE.match(email):
+        return jsonify({"error": "Please enter a valid email address."}), 400
+    if len(password) < MIN_PASSWORD_LEN:
+        return jsonify({"error": f"Password must be at least {MIN_PASSWORD_LEN} characters."}), 400
 
     result, error = create_user(name, email, password)
     if error:
@@ -1844,9 +1984,9 @@ def register():
 
 @app.post("/auth/login")
 def login():
-    data = request.get_json() or {}
-    email = data.get("email", "").strip().lower()
-    password = data.get("password", "")
+    data = _json_body()
+    email = str(data.get("email") or "").strip().lower()
+    password = str(data.get("password") or "")
 
     result = login_user(email, password)
     if not result:
@@ -1857,18 +1997,31 @@ def login():
 
 @app.post("/auth/google")
 def google():
-    data = request.get_json() or {}
+    data = _json_body()
     token = data.get("id_token")
 
     if not token:
         return jsonify({"error": "Missing Google token."}), 400
 
+    # Without a client id, verify_oauth2_token would skip the audience check.
+    if not GOOGLE_CLIENT_ID:
+        return jsonify({"error": "Google login is not configured on the server."}), 503
+
     try:
         idinfo = id_token.verify_oauth2_token(token, requests.Request(), GOOGLE_CLIENT_ID)
-        result = google_login(idinfo)
-        return jsonify(result)
     except Exception as e:
         return jsonify({"error": "Invalid Google token.", "details": str(e)}), 401
+
+    if not idinfo.get("email") or not idinfo.get("email_verified", False):
+        return jsonify({"error": "Your Google email is not verified."}), 401
+
+    try:
+        result = google_login(idinfo)
+    except Exception as e:
+        print("google_login failed:", e)
+        return jsonify({"error": "Google login failed. Please try again."}), 500
+
+    return jsonify(result)
 
 # --------------------------
 # Sessions
@@ -1884,14 +2037,7 @@ def list_sessions():
 @app.get("/sessions/<session_id>/messages")
 @require_auth
 def session_messages(session_id):
-    conn = get_db()
-    session_row = conn.execute(
-        "SELECT * FROM sessions WHERE id=%s AND user_id=%s",
-        (session_id, request.user["id"])
-    ).fetchone()
-    conn.close()
-
-    if not session_row:
+    if not get_session_row(request.user["id"], session_id):
         return jsonify({"error": "Conversation not found"}), 404
 
     messages = get_chat_history_for_display(request.user["id"], session_id)
@@ -1901,14 +2047,7 @@ def session_messages(session_id):
 @app.delete("/sessions/<session_id>")
 @require_auth
 def delete_session_route(session_id):
-    conn = get_db()
-    session_row = conn.execute(
-        "SELECT * FROM sessions WHERE id=%s AND user_id=%s",
-        (session_id, request.user["id"])
-    ).fetchone()
-    conn.close()
-
-    if not session_row:
+    if not get_session_row(request.user["id"], session_id):
         return jsonify({"error": "Conversation not found"}), 404
 
     delete_session(request.user["id"], session_id)
@@ -1921,15 +2060,29 @@ def delete_session_route(session_id):
 @app.post("/chat")
 @require_auth
 def chat():
-    return _chat_impl(request.get_json() or {}, request.user)
+    return _chat_impl(_json_body(), request.user)
+
+
+def _detect_mime_from_bytes(raw, fallback="image/png"):
+    if raw.startswith(b"\x89PNG"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8"):
+        return "image/jpeg"
+    if raw.startswith(b"GIF"):
+        return "image/gif"
+    if raw.startswith(b"RIFF") and b"WEBP" in raw[:16]:
+        return "image/webp"
+    if raw.startswith(b"BM"):
+        return "image/bmp"
+    return fallback
 
 
 def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=None):
 
-    message = data.get("message", "").strip()
-    image = data.get("image")
-    file = data.get("file")
-    folder = data.get("folder")
+    message = str(data.get("message") or "").strip()
+    image = data.get("image") if isinstance(data.get("image"), str) else None
+    file = data.get("file") if isinstance(data.get("file"), dict) else None
+    folder = data.get("folder") if isinstance(data.get("folder"), dict) else None
     session_id = data.get("session_id")
 
     user_id = user["id"]
@@ -1946,19 +2099,7 @@ def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=
         if looks_like_image:
             try:
                 raw = base64.b64decode(_strip_data_url_prefix(file.get("content", "")))
-                if raw.startswith(b"\x89PNG"):
-                    detected_mime = "image/png"
-                elif raw.startswith(b"\xff\xd8"):
-                    detected_mime = "image/jpeg"
-                elif raw.startswith(b"GIF"):
-                    detected_mime = "image/gif"
-                elif raw.startswith(b"RIFF") and b"WEBP" in raw[:16]:
-                    detected_mime = "image/webp"
-                elif raw.startswith(b"BM"):
-                    detected_mime = "image/bmp"
-                else:
-                    detected_mime = fmime or "image/png"
-
+                detected_mime = _detect_mime_from_bytes(raw, fmime or "image/png")
                 image = f"data:{detected_mime};base64,{base64.b64encode(raw).decode()}"
                 file = None
                 print(f"📷 Promoted '{fname}' ({detected_mime}, {len(raw)//1024} KB) to image")
@@ -1969,16 +2110,7 @@ def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=
     if image and not image.startswith("data:"):
         try:
             head = base64.b64decode(image[:64], validate=False)
-            if head.startswith(b"\x89PNG"):
-                mime = "image/png"
-            elif head.startswith(b"\xff\xd8"):
-                mime = "image/jpeg"
-            elif head.startswith(b"GIF"):
-                mime = "image/gif"
-            elif head.startswith(b"RIFF") and b"WEBP" in head[:16]:
-                mime = "image/webp"
-            else:
-                mime = "image/png"
+            mime = _detect_mime_from_bytes(head)
             image = f"data:{mime};base64,{image}"
             print(f"📷 Normalized image to {mime}")
         except Exception as e:
@@ -2015,6 +2147,10 @@ def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=
         image_prompt = video_prompt = tts_prompt = None
         generate_image_flag = generate_video = generate_speech_flag = False
 
+    # Session handling. History is read BEFORE the new user message is saved,
+    # otherwise the current message was sent to the model twice (once from
+    # history, once appended below).
+    history = []
     if not session_id:
         if message:
             title = message[:60] + ("..." if len(message) > 60 else "")
@@ -2026,15 +2162,10 @@ def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=
             title = "New conversation"
         session_id = create_session(user_id, title)
     else:
-        conn = get_db()
-        session_row = conn.execute(
-            "SELECT * FROM sessions WHERE id=%s AND user_id=%s",
-            (session_id, user_id)
-        ).fetchone()
-        conn.close()
-
-        if not session_row:
+        session_id = str(session_id)
+        if not get_session_row(user_id, session_id):
             return jsonify({"error": "Invalid session"}), 404
+        history = get_chat_history(user_id, session_id, limit=6)
 
     save_message(user_id, session_id, "user", message)
 
@@ -2059,7 +2190,8 @@ def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=
 
     # Image EDIT path — only fires when the user explicitly asks to modify
     # the image. Questions like "what's in it" fall through to vision.
-    if image and detect_image_edit_request(message):
+    edit_failed = False
+    if image and allow_media and detect_image_edit_request(message):
         try:
             raw_bytes = base64.b64decode(_strip_data_url_prefix(image))
         except Exception as e:
@@ -2077,8 +2209,9 @@ def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=
                     "session_id": session_id,
                 })
             else:
-                # Edit failed (e.g. provider not available) — fall through
-                # to vision analysis so the user still gets a useful answer.
+                # Edit failed — fall through to vision analysis, but tell the
+                # model so it doesn't pretend the edit happened.
+                edit_failed = True
                 print("↷ Image edit unavailable — falling through to vision analysis")
 
     if generate_video:
@@ -2100,7 +2233,7 @@ def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=
             return jsonify({"reply": fail_note, "session_id": session_id}), 503
 
     if generate_speech_flag:
-        audio_url = generate_speech(tts_prompt or message)
+        audio_url = generate_speech(tts_prompt or message, voice=data.get("voice") or ORPHEUS_DEFAULT_VOICE)
         if audio_url:
             assistant_note = "🔊 Here's the audio."
             save_message(user_id, session_id, "assistant", assistant_note)
@@ -2115,6 +2248,13 @@ def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=
             return jsonify({"reply": fail_note, "session_id": session_id}), 503
 
     extra_context = build_file_context(file) + build_folder_context(folder)
+
+    if edit_failed:
+        extra_context += (
+            "\n\n[Note: the user asked to edit the attached image, but image editing is "
+            "currently unavailable. Briefly tell them that, then help with what you can "
+            "(e.g. describe the image or suggest how to make the edit elsewhere).]\n"
+        )
 
     manual_search_urls = []
     injected_authoritative_data = False
@@ -2139,13 +2279,7 @@ def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=
             save_message(user_id, session_id, "assistant", clarify)
             return jsonify({"reply": clarify, "session_id": session_id})
 
-    is_weather_followup = (
-        session_id in _SESSION_LAST_WEATHER_LOCATION
-        and not detect_weather_query(message)
-        and len(message.split()) <= 8
-        and any(w in message.lower() for w in _WEATHER_FOLLOWUP_WORDS)
-    )
-    is_weather_related = detect_weather_query(message) or is_weather_followup
+    is_weather_related = detect_weather_query(message) or is_weather_followup_message(session_id, message)
 
     if not image and not is_time_query and (detect_needs_search(message) or is_weather_related):
         weather_context, weather_urls = "", []
@@ -2171,9 +2305,10 @@ def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=
             extra_context += search_context
 
     summary = get_session_summary(session_id)
-    history = get_chat_history(user_id, session_id, limit=6)
 
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    now_utc = datetime.now(timezone.utc)
+    system_text = SYSTEM_PROMPT + f"\nCurrent date and time (UTC): {now_utc.strftime('%A, %d %B %Y, %H:%M')}.\n"
+    messages = [{"role": "system", "content": system_text}]
 
     if extra_system:
         messages.append({"role": "system", "content": extra_system})
@@ -2181,24 +2316,22 @@ def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=
     if summary:
         messages.append({"role": "system", "content": f"Conversation summary:\n{summary}"})
 
-    if extra_context:
+    if extra_context.strip():
         messages.append({"role": "system", "content": extra_context.strip()})
 
     messages.extend(history)
 
     if image:
         vision_prefix = (
-            "⚠️ CRITICAL: A NEW image is attached to THIS message. It is NOT "
-            "the same image as any earlier in this conversation. You MUST "
-            "analyze the image bytes below — do NOT describe an image from "
-            "history. If you cannot see the new image, say so explicitly "
-            "instead of describing a previous one.\n\n"
-            "Now describe ONLY what you actually see in the attached image:\n\n"
+            "A NEW image is attached to THIS message. It is NOT the same image as any "
+            "earlier in this conversation. Base your answer on the attached image only — "
+            "do NOT describe an image from history. If you cannot see the image, say so "
+            "explicitly.\n\n"
         )
         messages.append({
             "role": "user",
             "content": [
-                {"type": "text", "text": vision_prefix + (message or "Analyze this image.")},
+                {"type": "text", "text": vision_prefix + (message or "Describe this image.")},
                 {"type": "image_url", "image_url": {"url": image}}
             ]
         })
@@ -2221,7 +2354,7 @@ def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=
     def reasoning_params_for(provider, model_id):
         if provider != "groq":
             return {}
-        if model_id == "qwen/qwen3.6-27b":
+        if model_id in ("qwen/qwen3-32b", "qwen/qwen3.6-27b"):
             return {"reasoning_effort": "none"}
         if model_id in ("openai/gpt-oss-120b", "openai/gpt-oss-20b"):
             return {"reasoning_effort": "low"}
@@ -2229,6 +2362,24 @@ def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=
 
     reply = None
     used_model = None
+
+    def _extract_cf_text(cf_data):
+        if not isinstance(cf_data, dict):
+            return None
+        result = cf_data.get("result")
+        if isinstance(result, str):
+            return result
+        if isinstance(result, dict):
+            text = result.get("response") or result.get("text")
+            if isinstance(text, str) and text:
+                return text
+            # OpenAI-style shape returned by some newer Workers AI models.
+            choices = result.get("choices")
+            if isinstance(choices, list) and choices:
+                content = (choices[0].get("message") or {}).get("content")
+                if isinstance(content, str) and content:
+                    return content
+        return None
 
     def _try_model(provider, model):
         """Try a single model. Returns (reply_text, sources) or (None, [])."""
@@ -2242,22 +2393,16 @@ def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=
                     CF_ACCOUNT_URL.format(account_id=CLOUDFLARE_ACCOUNT_ID, model=model),
                     headers={"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}"},
                     json={"messages": messages, "temperature": 0.7},
-                    timeout=60,
+                    timeout=PROVIDER_TIMEOUT + 15,
                 )
                 if cf_resp.status_code != 200:
                     print(f"↷ Cloudflare {model} HTTP {cf_resp.status_code}")
                     return None, []
-                cf_data = cf_resp.json()
-                cf_text = None
-                if isinstance(cf_data, dict):
-                    result = cf_data.get("result") or {}
-                    if isinstance(result, dict):
-                        cf_text = result.get("response") or result.get("text")
-                    elif isinstance(result, str):
-                        cf_text = result
+                cf_text = _extract_cf_text(cf_resp.json())
+                cf_text = strip_thinking(cf_text) if cf_text else None
                 if not cf_text:
                     return None, []
-                return strip_thinking(cf_text), list(manual_search_urls)
+                return cf_text, list(manual_search_urls)
             except Exception as e:
                 print(f"Cloudflare {model} failed: {e}")
                 return None, []
@@ -2274,6 +2419,7 @@ def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=
                 messages=messages,
                 temperature=0.7,
                 max_tokens=4096,
+                timeout=PROVIDER_TIMEOUT,
                 **reasoning_params_for(provider, model),
             )
             text = strip_thinking(response.choices[0].message.content)
@@ -2304,7 +2450,16 @@ def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=
                 print(f"⚠️ Model {provider}/{model} failed: {e}")
             return None, []
 
+    # Stop walking the (very long) fallback chain once the time budget is
+    # spent, so the request returns before the host's function timeout.
+    started = time.monotonic()
+    soft_deadline = started + MODEL_TIME_BUDGET
+    hard_deadline = soft_deadline + 25
+
     for provider, model in MODELS:
+        if time.monotonic() > soft_deadline:
+            print("⏱️ Model time budget spent — moving to final fallback")
+            break
         text, sources = _try_model(provider, model)
         if text:
             reply = text
@@ -2314,8 +2469,10 @@ def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=
             break
 
     if reply is None and CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN:
-        print("↷ All primary providers exhausted — falling back to Cloudflare text models")
+        print("↷ Primary providers exhausted — falling back to Cloudflare text models")
         for cf_model in CF_TEXT_MODELS:
+            if time.monotonic() > hard_deadline:
+                break
             text, sources = _try_model("cloudflare", cf_model)
             if text:
                 reply = text
@@ -2330,42 +2487,42 @@ def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=
             "session_id": session_id
         }), 503
 
-    if manual_search_urls:
+    if SHOW_SOURCES and manual_search_urls:
         reply += format_sources(manual_search_urls)
 
     reply, file_url, file_label = extract_and_package_files(reply)
 
     save_message(user_id, session_id, "assistant", reply)
 
-    conn = get_db()
-    count = conn.execute(
-        "SELECT COUNT(*) as total FROM chat_history WHERE session_id=%s",
-        (session_id,)
-    ).fetchone()["total"]
-    conn.close()
+    try:
+        count = count_session_messages(session_id)
 
-    if count % 10 == 0:
-        current_summary = get_session_summary(session_id)
-        recent = get_chat_history(user_id, session_id, limit=10)
+        if count % 10 == 0:
+            current_summary = get_session_summary(session_id)
+            recent = get_chat_history(user_id, session_id, limit=10)
+            recent_text = "\n".join(f"{m['role']}: {m['content']}" for m in recent)
 
-        summary_prompt = [
-            {
-                "role": "system",
-                "content": (
-                    "Update this conversation summary.\n"
-                    "Keep important facts, names, preferences, decisions and context.\n"
-                    "Keep it under 1000 words."
-                )
-            },
-            {
-                "role": "user",
-                "content": f"Current Summary:\n{current_summary}\n\nRecent Messages:\n{recent}"
-            }
-        ]
+            summary_prompt = [
+                {
+                    "role": "system",
+                    "content": (
+                        "Update this conversation summary.\n"
+                        "Keep important facts, names, preferences, decisions and context.\n"
+                        "Keep it under 1000 words."
+                    )
+                },
+                {
+                    "role": "user",
+                    "content": f"Current Summary:\n{current_summary}\n\nRecent Messages:\n{recent_text}"
+                }
+            ]
 
-        new_summary = create_chat_summary(summary_prompt)
-        if new_summary:
-            update_session_summary(session_id, new_summary)
+            new_summary = create_chat_summary(summary_prompt)
+            if new_summary:
+                update_session_summary(session_id, new_summary)
+    except Exception as e:
+        # Summarising is best-effort; never fail a reply that was already generated.
+        print("session summary update failed:", e)
 
     return jsonify({
         "reply": reply,
@@ -2382,7 +2539,7 @@ def _chat_impl(data, user, allow_media=True, models_override=None, extra_system=
 @app.post("/transcribe")
 @require_auth
 def transcribe_route():
-    data = request.get_json() or {}
+    data = _json_body()
     audio_b64 = data.get("audio")
     filename = data.get("filename", "audio.wav")
 
@@ -2404,9 +2561,9 @@ def transcribe_route():
 @app.post("/tts")
 @require_auth
 def tts_route():
-    data = request.get_json() or {}
-    text = (data.get("text") or "").strip()
-    voice = data.get("voice", ORPHEUS_DEFAULT_VOICE)
+    data = _json_body()
+    text = str(data.get("text") or "").strip()
+    voice = _normalize_voice(data.get("voice", ORPHEUS_DEFAULT_VOICE))
 
     if not text:
         return jsonify({"error": "No text provided."}), 400
@@ -2421,8 +2578,8 @@ def tts_route():
 @app.post("/generate-image")
 @require_auth
 def generate_image_route():
-    data = request.get_json() or {}
-    prompt = (data.get("prompt") or "").strip()
+    data = _json_body()
+    prompt = str(data.get("prompt") or "").strip()
 
     if not prompt:
         return jsonify({"error": "No prompt provided."}), 400
@@ -2440,8 +2597,8 @@ def generate_image_route():
 @app.post("/edit-image")
 @require_auth
 def edit_image_route():
-    data = request.get_json() or {}
-    prompt = (data.get("prompt") or "").strip()
+    data = _json_body()
+    prompt = str(data.get("prompt") or "").strip()
     image_b64 = data.get("image")
     strength = data.get("strength", 0.75)
 
@@ -2474,8 +2631,8 @@ def edit_image_route():
 @app.post("/inpaint-image")
 @require_auth
 def inpaint_image_route():
-    data = request.get_json() or {}
-    prompt = (data.get("prompt") or "").strip()
+    data = _json_body()
+    prompt = str(data.get("prompt") or "").strip()
     image_b64 = data.get("image")
     mask_b64 = data.get("mask")
 
@@ -2497,8 +2654,8 @@ def inpaint_image_route():
 @app.post("/generate-video")
 @require_auth
 def generate_video_route():
-    data = request.get_json() or {}
-    prompt = (data.get("prompt") or "").strip()
+    data = _json_body()
+    prompt = str(data.get("prompt") or "").strip()
 
     if not prompt:
         return jsonify({"error": "No prompt provided."}), 400
@@ -2522,8 +2679,6 @@ def generate_video_route():
 #    to create an API key. The key is shown ONCE.
 # 2. Send it with every request:  Authorization: Bearer ilm_xxx   (or X-API-Key)
 # 3. POST /v1/chat  {"message": "hi", "session_id": "..."}
-
-import hashlib
 
 API_KEY_PREFIX = "ilm_"
 API_RATE_LIMIT_PER_MIN = int(os.getenv("API_RATE_LIMIT_PER_MIN", "20"))
@@ -2558,13 +2713,12 @@ def _check_rate_limit(key_id):
     """Counts this request. Returns None if allowed, else 'minute' or 'day'.
     Stored in Postgres because Vercel runs many separate instances, so an
     in-memory counter would not be shared between them."""
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc)
     minute_bucket = "m:" + now.strftime("%Y-%m-%dT%H:%M")
     day_bucket = "d:" + now.strftime("%Y-%m-%d")
-    old_minute_cutoff = "m:" + now.strftime("%Y-%m-%d")  # anything before today
+    today = now.strftime("%Y-%m-%d")
 
-    conn = get_db()
-    try:
+    with get_db() as conn:
         counts = {}
         for bucket in (minute_bucket, day_bucket):
             row = conn.execute(
@@ -2577,15 +2731,15 @@ def _check_rate_limit(key_id):
             ).fetchone()
             counts[bucket] = row["count"]
 
-        # tidy up: first request of a new minute -> drop per-minute rows from earlier days
+        # Tidy up on the first request of a new minute: drop per-minute rows
+        # from earlier days and per-day rows from before today.
         if counts[minute_bucket] == 1:
             conn.execute(
-                "DELETE FROM api_usage WHERE bucket > 'm:' AND bucket < %s",
-                (old_minute_cutoff,),
+                "DELETE FROM api_usage WHERE (bucket LIKE 'm:%%' AND bucket < %s) "
+                "OR (bucket LIKE 'd:%%' AND bucket < %s)",
+                ("m:" + today, "d:" + today),
             )
         conn.commit()
-    finally:
-        conn.close()
 
     if counts[minute_bucket] > API_RATE_LIMIT_PER_MIN:
         return "minute"
@@ -2601,8 +2755,7 @@ def require_api_key(f):
         if not raw.startswith(API_KEY_PREFIX):
             return jsonify({"error": "Missing or invalid API key."}), 401
 
-        conn = get_db()
-        try:
+        with get_db() as conn:
             row = conn.execute(
                 """
                 SELECT k.id AS key_id, u.id, u.name, u.email
@@ -2614,11 +2767,9 @@ def require_api_key(f):
             if row:
                 conn.execute(
                     "UPDATE api_keys SET last_used_at=%s WHERE id=%s",
-                    (datetime.utcnow().isoformat(), row["key_id"]),
+                    (utcnow_iso(), row["key_id"]),
                 )
                 conn.commit()
-        finally:
-            conn.close()
 
         if not row:
             return jsonify({"error": "Invalid or revoked API key."}), 401
@@ -2645,12 +2796,11 @@ def require_api_key(f):
 @app.post("/v1/keys")
 @require_auth
 def create_api_key():
-    data = request.get_json(silent=True) or {}
-    name = (data.get("name") or "My key").strip()[:60] or "My key"
+    data = _json_body()
+    name = str(data.get("name") or "My key").strip()[:60] or "My key"
     user_id = request.user["id"]
 
-    conn = get_db()
-    try:
+    with get_db() as conn:
         active = conn.execute(
             "SELECT COUNT(*) AS total FROM api_keys WHERE user_id=%s AND revoked=0",
             (user_id,),
@@ -2666,11 +2816,9 @@ def create_api_key():
             VALUES (%s, %s, %s, %s, %s, %s)
             """,
             (key_id, user_id, name, _hash_api_key(raw_key),
-             raw_key[:8] + "…" + raw_key[-4:], datetime.utcnow().isoformat()),
+             raw_key[:8] + "…" + raw_key[-4:], utcnow_iso()),
         )
         conn.commit()
-    finally:
-        conn.close()
 
     return jsonify({
         "id": key_id,
@@ -2683,8 +2831,7 @@ def create_api_key():
 @app.get("/v1/keys")
 @require_auth
 def list_api_keys():
-    conn = get_db()
-    try:
+    with get_db() as conn:
         rows = conn.execute(
             """
             SELECT id, name, key_preview, created_at, last_used_at
@@ -2692,24 +2839,19 @@ def list_api_keys():
             """,
             (request.user["id"],),
         ).fetchall()
-    finally:
-        conn.close()
     return jsonify({"keys": rows})
 
 
 @app.delete("/v1/keys/<key_id>")
 @require_auth
 def revoke_api_key(key_id):
-    conn = get_db()
-    try:
+    with get_db() as conn:
         cur = conn.execute(
             "UPDATE api_keys SET revoked=1 WHERE id=%s AND user_id=%s AND revoked=0",
             (key_id, request.user["id"]),
         )
         changed = cur.rowcount
         conn.commit()
-    finally:
-        conn.close()
     if not changed:
         return jsonify({"error": "Key not found."}), 404
     return jsonify({"success": True})
@@ -2756,21 +2898,21 @@ def v1_chat():
       max_chars   (optional) hard cap on reply length, e.g. 200 for Roblox chat bubbles
       fast        (optional, default true) use the short list of fast models
     """
-    body = request.get_json(silent=True) or {}
+    body = _json_body()
 
-    message = (body.get("message") or "").strip()
+    message = str(body.get("message") or "").strip()
     if not message:
         return jsonify({"error": "'message' is required."}), 400
     if len(message) > API_MAX_MESSAGE_CHARS:
         return jsonify({"error": f"'message' is too long (max {API_MAX_MESSAGE_CHARS} characters)."}), 413
 
-    fmt = (body.get("format") or "plain").lower()
+    fmt = str(body.get("format") or "plain").lower()
     try:
         max_chars = max(0, min(int(body.get("max_chars") or 0), 8000))
     except (TypeError, ValueError):
         max_chars = 0
 
-    persona = (body.get("persona") or "").strip()[:1000]
+    persona = str(body.get("persona") or "").strip()[:1000]
     extra_parts = []
     if persona:
         extra_parts.append("Extra instructions from the app using this API:\n" + persona)
@@ -2825,5 +2967,5 @@ if __name__ == "__main__":
     app.run(
         host="0.0.0.0",
         port=int(os.environ.get("PORT", 5000)),
-        debug=True
+        debug=os.environ.get("FLASK_DEBUG", "0") == "1"
     )
