@@ -85,8 +85,7 @@ CANONICAL_IDENTITY = (
 CANONICAL_FAMILY = (
     "In Family of Taha Bilal there are 2 sisters Zainah Bilal and Zarmeen, "
     "He has 2 brothers Talha Bilal and Tayyab Bilal, His father name is "
-    "Muhammad Bilal and mother's name is Zoya Bilal and his cousins name are Arham Abdullah, Ahad Abdullah, Mahad Abdullah, Shafaq Qaiser, Muneeb Ur Rehman, Moiz Ur Rehman, Azaz Ur Rehman, Abdul Rehman. His Aunts Are Ufaq Qaiser, Maria Shahzad, Bushra Shahzad (Not same Husband as Maria Shahzad), Sidra Faryal
-    "
+    "Muhammad Bilal and mother's name is Zoya Bilal and his cousins name are Arham Abdullah, Ahad Abdullah, Mahad Abdullah, Shafaq Qaiser, Muneeb Ur Rehman, Moiz Ur Rehman, Azaz Ur Rehman, Abdul Rehman. His Aunts Are Ufaq Qaiser, Maria Shahzad, Bushra Shahzad (Not same Husband as Maria Shahzad), Sidra Faryal "
 )
 
 # Set to True to skip the LLM entirely for identity questions (100% exact answer).
