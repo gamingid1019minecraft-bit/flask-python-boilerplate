@@ -41,6 +41,17 @@ CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID")
 CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
 
+# Fallback: build the connection string from the separate SUPABASE_DB_* variables
+# (this is how your .env / Vercel settings store it).
+if not DATABASE_URL and os.getenv("SUPABASE_DB_HOST"):
+    DATABASE_URL = "postgresql://{user}:{pw}@{host}:{port}/{name}".format(
+        user=urllib.parse.quote_plus(os.getenv("SUPABASE_DB_USER", "postgres")),
+        pw=urllib.parse.quote_plus(os.getenv("SUPABASE_DB_PASSWORD", "")),
+        host=os.getenv("SUPABASE_DB_HOST"),
+        port=os.getenv("SUPABASE_DB_PORT", "6543"),
+        name=os.getenv("SUPABASE_DB_NAME", "postgres"),
+    )
+
 if not GOOGLE_CLIENT_ID:
     raise Exception("GOOGLE_CLIENT_ID not found in .env")
 if not GROQ_API_KEY:
