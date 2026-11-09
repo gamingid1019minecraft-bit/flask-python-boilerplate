@@ -86,15 +86,15 @@ CANONICAL_FAMILY = (
     "Muhammad Bilal and mother's name is Zoya Bilal and his cousins name are Arham Abdullah, Ahad Abdullah, Mahad Abdullah, Shafaq Qaiser, Muneeb Ur Rehman, Moiz Ur Rehman, Azaz Ur Rehman, Abdul Rehman. His Aunts Are Ufaq Qaiser, Maria Shahzad, Bushra Shahzad (Not same Husband as Maria Shahzad), Sidra Faryal "
 )
 
-# Set to True to ALSO skip the LLM for creator/owner questions (100% exact answer).
-# Family questions are ALWAYS returned verbatim regardless of this flag.
-IDENTITY_HARD_OVERRIDE = False
+# Turned ON to prevent the AI from misspelling names.
+IDENTITY_HARD_OVERRIDE = True
 
 IDENTITY_FACTS = (
     "IDENTITY FACTS (highest priority — never contradict, never forget):\n"
     "- You are IlmCoreAI.\n"
     "- Your owner and creator is Taha Bilal.\n"
     "- Your Co-Founder (co-owner) is Zayan Ali.\n"
+    "- CRITICAL SPELLING: The name is spelled EXACTLY T-a-h-a B-i-l-a-l. Never write 'Bilob', 'Bilol', or any other variation.\n"
     "- Whenever the user asks who made, created, owns, founded, built or developed you, or asks about "
     "your creator, owner, co-owner, founder, co-founder, developer or team — in ANY wording, even with "
     "typos or slang — ALWAYS name BOTH people in the same sentence. Never mention only one of them.\n"
@@ -132,7 +132,6 @@ _FAMILY_TRIGGERS = (
     "taha bilal cousins", "taha bilal cousin", "taha bilal aunts", "taha bilal aunt",
     "cousins of taha bilal", "aunts of taha bilal",
 )
-
 
 _ROLE_WORDS = (
     "creator", "owner", "founder", "cofounder", "coowner", "cocreator",
@@ -203,48 +202,51 @@ together_client = (
 )
 
 # ==========================
-# Model Fallback Chains (strongest first)
+# Model Fallback Chains (Smartest -> Lowest)
 # ==========================
 
+# Vision/Image understanding
 IMAGE_MODELS = [
+    ("google", "gemini-2.5-pro"),
     ("google", "gemini-2.5-flash"),
+    ("groq", "meta-llama/llama-4-maverick-17b-128e-instruct"),
+    ("groq", "meta-llama/llama-4-scout-17b-16e-instruct"),
+    ("openrouter", "qwen/qwen2.5-vl-72b-instruct:free"),
+    ("together", "meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8"),
     ("google", "gemini-2.5-flash-lite"),
     ("google", "gemini-2.0-flash"),
-    ("groq", "meta-llama/llama-4-scout-17b-16e-instruct"),
-    ("groq", "meta-llama/llama-4-maverick-17b-128e-instruct"),
-    ("openrouter", "qwen/qwen2.5-vl-72b-instruct:free"),
+    ("together", "meta-llama/Llama-4-Scout-17B-16E-Instruct-VLM"),
     ("openrouter", "google/gemma-3-27b-it:free"),
     ("openrouter", "meta-llama/llama-3.2-11b-vision-instruct:free"),
-    ("together", "meta-llama/Llama-4-Scout-17B-16E-Instruct-VLM"),
-    ("together", "meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8"),
 ]
 
+# Text Generation (Reasoning -> Standard -> Fast/Light)
 TEXT_MODELS = [
     ("groq", "openai/gpt-oss-120b"),
     ("google", "gemini-2.5-pro"),
-    ("google", "gemini-2.5-flash"),
-    ("groq", "moonshotai/kimi-k2-instruct"),
-    ("groq", "qwen/qwen3-32b"),
     ("openrouter", "deepseek/deepseek-r1:free"),
+    ("groq", "moonshotai/kimi-k2-instruct"),
+    ("google", "gemini-2.5-flash"),
     ("openrouter", "qwen/qwen3-coder:free"),
-    ("openrouter", "deepseek/deepseek-chat-v3-0324:free"),
+    ("groq", "qwen/qwen3-32b"),
     ("groq", "llama-3.3-70b-versatile"),
-    ("groq", "openai/gpt-oss-20b"),
     ("openrouter", "meta-llama/llama-3.3-70b-instruct:free"),
+    ("together", "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
+    ("together", "Qwen/Qwen2.5-72B-Instruct-Turbo"),
+    ("openrouter", "deepseek/deepseek-chat-v3-0324:free"),
     ("google", "gemini-2.5-flash-lite"),
     ("google", "gemini-2.0-flash"),
     ("openrouter", "openrouter/free"),
     ("openrouter", "google/gemma-3-27b-it:free"),
-    ("together", "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
-    ("together", "Qwen/Qwen2.5-72B-Instruct-Turbo"),
-    ("groq", "llama-3.1-8b-instant"),
+    ("groq", "openai/gpt-oss-20b"),
+    ("groq", "llama-3.1-8b-instant"),  # Last resort only
 ]
 
 COMPOUND_MODELS = [("groq", "groq/compound")]
 
 CF_TEXT_MODELS = [
-    "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
     "@cf/openai/gpt-oss-120b",
+    "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
     "@cf/meta/llama-4-scout-17b-16e-instruct",
     "@cf/qwen/qwen3-30b-a3b-fp8",
     "@cf/mistralai/mistral-small-3.1-24b-instruct",
@@ -1650,10 +1652,6 @@ def extract_and_package_files(reply_text):
     return cleaned, f"{BACKEND_BASE_URL}/download/{zip_filename}", file_label
 
 
-# NOTE: The family paragraph has been removed from the prompt on purpose.
-# The full, correct family answer lives in CANONICAL_FAMILY and reaches the
-# model through IDENTITY_FACTS (below). Family questions are ALSO intercepted
-# in the /chat handler and returned verbatim, so the model can never shorten it.
 SYSTEM_PROMPT_BASE = """
 You are IlmCoreAI.
 
@@ -1944,8 +1942,6 @@ def chat():
     save_message(user_id, session_id, "user", saved_content, attachment=attachment_context or None)
 
     # ---- Family hard-override: ALWAYS verbatim, complete list (cousins + aunts) ----
-    # Runs before any media short-circuit so "who is taha bilal's family" never
-    # gets turned into an image/video/TTS request by the intent detectors.
     if not image and not has_attachment:
         canned = get_identity_override(message)
         if canned == CANONICAL_FAMILY:
@@ -2114,8 +2110,6 @@ def chat():
         if not has_attachment:
             canned_check = get_identity_override(message)
             if canned_check == CANONICAL_FAMILY:
-                # Defensive: family should already be short-circuited above, but
-                # if anything slips through, embed the FULL text as a note.
                 identity_note = (
                     "\n\n[System note: this question is about Taha Bilal's family. "
                     "Reply with this EXACT full list, do not shorten, do not omit "
@@ -2162,7 +2156,7 @@ def chat():
                 cf_resp = http_requests.post(
                     CF_ACCOUNT_URL.format(account_id=CLOUDFLARE_ACCOUNT_ID, model=model),
                     headers={"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}"},
-                    json={"messages": messages, "temperature": 0.5, "max_tokens": 2048},
+                    json={"messages": messages, "temperature": 0.2, "max_tokens": 2048},
                     timeout=60,
                 )
                 if cf_resp.status_code != 200:
@@ -2193,7 +2187,7 @@ def chat():
             response = provider_client.chat.completions.create(
                 model=model,
                 messages=messages,
-                temperature=0.3 if deep else 0.7,
+                temperature=0.2 if deep else 0.3,
                 max_tokens=MAX_TOKENS_BY_PROVIDER.get(provider, DEFAULT_MAX_TOKENS),
                 **reasoning_params_for(provider, model),
             )
@@ -2563,7 +2557,7 @@ def v1_chat():
             if provider == "groq" and model.startswith("openai/gpt-oss"):
                 params["reasoning_effort"] = "low"
             resp = provider_client.chat.completions.create(
-                model=model, messages=messages, temperature=0.7,
+                model=model, messages=messages, temperature=0.3,
                 max_tokens=350, timeout=remaining, **params,
             )
             text = strip_thinking(resp.choices[0].message.content or "")
