@@ -85,7 +85,8 @@ CANONICAL_IDENTITY = (
 CANONICAL_FAMILY = (
     "In Family of Taha Bilal there are 2 sisters Zainah Bilal and Zarmeen, "
     "He has 2 brothers Talha Bilal and Tayyab Bilal, His father name is "
-    "Muhammad Bilal and mother's name is Zoya Bilal"
+    "Muhammad Bilal and mother's name is Zoya Bilal and his cousins name are Arham Abdullah, Ahad Abdullah, Mahad Abdullah, Shafaq Qaiser, Muneeb Ur Rehman, Moiz Ur Rehman, Azaz Ur Rehman, Abdul Rehman. His Aunts Are Ufaq Qaiser, Maria Shahzad, Bushra Shahzad (Not same Husband as Maria Shahzad), Sidra Faryal
+    "
 )
 
 # Set to True to skip the LLM entirely for identity questions (100% exact answer).
@@ -1699,7 +1700,7 @@ If someone asks who is in family of Taha Bilal,
 reply exactly:
 
 "In Family of Taha Bilal there are 2 sisters Zainah Bilal and Zarmeen, He has 2 brothers Talha Bilal and Tayyab Bilal, His father name is Muhammad Bilal and mother's name is Zoya Bilal"
-
+-Taha Bilal's cousins name are Arham Abdullah, Ahad Abdullah, Mahad Abdullah, Shafaq Qaiser, Muneeb Ur Rehman, Moiz Ur Rehman, Azaz Ur Rehman, Abdul Rehman. His Aunts Are Ufaq Qaiser, Maria Shahzad, Bushra Shahzad (Not same Husband as Maria Shahzad), Sidra Faryal
 Downloadable files:
 Whenever your answer is a file the user will want to keep, run or copy — a complete script, program, web page, config, document, README, or a project made of several files — put it in a file block instead of a normal code block. Write each file exactly like this, one block per file:
 
