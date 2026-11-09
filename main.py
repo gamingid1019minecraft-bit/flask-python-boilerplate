@@ -251,7 +251,8 @@ CF_TEXT_MODELS = [
 
 CF_TTS_MODELS = ["@cf/myshell-ai/melotts", "@cf/deepgram/aura-1"]
 
-MAX_TOKENS_BY_PROVIDER = {"groq": 6000}
+# Increased token limits for large generation and auto-resume
+MAX_TOKENS_BY_PROVIDER = {"groq": 8192, "google": 8192, "openrouter": 8192, "together": 8192}
 DEFAULT_MAX_TOKENS = 8192
 
 
@@ -289,7 +290,6 @@ def _cf_run(model: str, payload: dict, timeout: int = 60):
             json=payload, timeout=timeout,
         )
         if resp.status_code != 200:
-            print(f"_cf_run({model}): HTTP {resp.status_code} — {resp.text[:300]}")
             return None
         ctype = resp.headers.get("Content-Type", "")
         if ctype.startswith("image/") or ctype.startswith("audio/") or ctype == "application/octet-stream":
@@ -300,7 +300,6 @@ def _cf_run(model: str, payload: dict, timeout: int = 60):
             return resp.content
         if isinstance(data, dict):
             if not data.get("success", True):
-                print(f"_cf_run({model}): API failure — {data.get('errors')}")
                 return None
             result = data.get("result") or {}
             if isinstance(result, dict) and result.get("image"):
@@ -308,8 +307,7 @@ def _cf_run(model: str, payload: dict, timeout: int = 60):
             if isinstance(result, str):
                 return base64.b64decode(result)
         return resp.content
-    except Exception as e:
-        print(f"_cf_run({model}) failed:", e)
+    except Exception:
         return None
 
 
@@ -701,7 +699,6 @@ def _extract_pdf(raw):
             return "", "this PDF has no selectable text (it looks like a scanned/image-only PDF)"
         return text, None
     except Exception as e:
-        print("PDF extraction failed:", e)
         return "", "the PDF could not be parsed"
 
 
@@ -719,7 +716,6 @@ def _extract_docx(raw):
         text = "\n".join(parts).strip()
         return (text, None) if text else ("", "the document appears to be empty")
     except Exception as e:
-        print("DOCX extraction failed:", e)
         return "", "the DOCX could not be parsed"
 
 
@@ -741,7 +737,6 @@ def _extract_xlsx(raw):
         text = "\n".join(parts).strip()
         return (text, None) if text else ("", "the workbook appears to be empty")
     except Exception as e:
-        print("XLSX extraction failed:", e)
         return "", "the Excel file could not be parsed"
 
 
@@ -761,7 +756,6 @@ def _extract_pptx(raw):
         text = "\n".join(parts).strip()
         return (text, None) if text else ("", "no text found in the presentation")
     except Exception as e:
-        print("PPTX extraction failed:", e)
         return "", "the PowerPoint file could not be parsed"
 
 
@@ -796,7 +790,6 @@ def extract_text_from_binary(name, mime, base64_str):
     try:
         raw = base64.b64decode(_strip_data_url_prefix(base64_str))
     except Exception as e:
-        print("Attachment base64 decode failed:", e)
         return "", "the file data was corrupted in transit"
 
     n = (name or "").lower()
@@ -1095,6 +1088,7 @@ def build_weather_context(snapshot):
             "label given above — do not guess or recompute it."
         )
     instruction += f" For example: {example}"
+    instruction += " You may mention that this data is from Open-Meteo if asked, but keep it brief."
     lines.append(instruction)
     lines.append("Do not mention where this data came from. Do NOT run your own search for this.")
     lines.append("--- end of weather data ---")
@@ -1272,8 +1266,7 @@ def build_search_context(results):
     lines = [
         "--- Live web search results (use these for anything time-sensitive) ---",
         "Instructions: Read these results and answer the user's question directly "
-        "and concisely with the actual fact/number/answer. Do NOT mention the search, "
-        "do NOT list or link the source URLs, and do NOT say \"according to\" a website.",
+        "and concisely with the actual fact/number/answer. When you use information from these results, mention the source URL if it adds value.",
     ]
     urls = []
     for i, r in enumerate(results, start=1):
@@ -1415,11 +1408,9 @@ def generate_image_cloudflare_flux(prompt):
             json={"prompt": clean_prompt}, timeout=45,
         )
         if resp.status_code != 200:
-            print(f"flux: HTTP {resp.status_code} — {resp.text[:500]}")
             return None
         data = resp.json()
         if not data.get("success"):
-            print(f"flux: API failure — {data.get('errors')}")
             return None
         b64_image = (data.get("result") or {}).get("image")
         if not b64_image:
@@ -1429,7 +1420,6 @@ def generate_image_cloudflare_flux(prompt):
             f.write(base64.b64decode(b64_image))
         return f"{BACKEND_BASE_URL}/generated_images/{filename}"
     except Exception as e:
-        print("generate_image_cloudflare_flux failed:", e)
         return None
 
 
@@ -1454,7 +1444,6 @@ def generate_image_edit_cloudflare(prompt, image_bytes, strength=0.75):
             timeout=60,
         )
         if resp.status_code != 200:
-            print(f"img2img: HTTP {resp.status_code} — {resp.text[:300]}")
             return None
         if "application/json" in resp.headers.get("Content-Type", ""):
             data = resp.json()
@@ -1471,7 +1460,6 @@ def generate_image_edit_cloudflare(prompt, image_bytes, strength=0.75):
             f.write(out_bytes)
         return f"{BACKEND_BASE_URL}/generated_images/{filename}"
     except Exception as e:
-        print("generate_image_edit_cloudflare failed:", e)
         return None
 
 
@@ -1497,7 +1485,6 @@ def generate_image_nano_banana(prompt):
             timeout=45,
         )
         if resp.status_code != 200:
-            print(f"nano_banana: HTTP {resp.status_code} — {resp.text[:500]}")
             return None
         candidates = resp.json().get("candidates") or []
         if not candidates:
@@ -1511,7 +1498,6 @@ def generate_image_nano_banana(prompt):
                 return f"{BACKEND_BASE_URL}/generated_images/{filename}"
         return None
     except Exception as e:
-        print("generate_image_nano_banana failed:", e)
         return None
 
 
@@ -1530,7 +1516,6 @@ def transcribe_audio_whisper(audio_bytes, filename="audio.wav"):
         )
         return transcription.text
     except Exception as e:
-        print("transcribe_audio_whisper failed:", e)
         return None
 
 
@@ -1554,7 +1539,6 @@ def generate_speech_orpheus(text, voice=ORPHEUS_DEFAULT_VOICE):
         response.write_to_file(os.path.join(GENERATED_AUDIO_DIR, filename))
         return f"{BACKEND_BASE_URL}/generated_audio/{filename}"
     except Exception as e:
-        print("generate_speech_orpheus failed:", e)
         return None
 
 
@@ -1578,9 +1562,7 @@ def generate_speech(text, voice=ORPHEUS_DEFAULT_VOICE):
     for model in CF_TTS_MODELS:
         url = generate_speech_cloudflare(text, voice="en-US", model=model)
         if url:
-            print(f"✅ TTS via {model}")
             return url
-    print("⚠️ All TTS providers failed")
     return None
 
 
@@ -1608,7 +1590,6 @@ def generate_video_cogvideox(prompt, image_input=None):
             dst.write(src.read())
         return f"{BACKEND_BASE_URL}/generated_videos/{filename}"
     except Exception as e:
-        print("generate_video_cogvideox failed:", e)
         return None
 
 
@@ -1634,7 +1615,6 @@ def extract_and_package_files(reply_text):
                 if safe_path:
                     zf.writestr(safe_path, content)
     except Exception as e:
-        print("Failed to package generated files:", e)
         return reply_text, None, None
 
     cleaned = FILE_BLOCK_RE.sub("", reply_text)
@@ -1701,11 +1681,12 @@ How to answer:
 - Use the conversation history and stay consistent with it.
 
 Attachments:
-- If a message contains "--- Attached file: NAME ---", the full (possibly truncated) text of that file IS included in the message. Read it and answer from it. Quote or reference specific parts.
+- If a message contains "--- Attached file: NAME ---", the full (possibly truncated) text of that file IS included in the message. Read it and answer from it.
 - Never say you cannot see or open an attached file when its text is present. 
 
 Live data:
-- If the context contains "Live weather data", "Live time data", or "Live web search results", that data is authoritative. Use it as-is, do not run your own search, and state the answer directly. Never list source URLs.
+- If the context contains "Live weather data", "Live time data", or "Live web search results", that data is authoritative. Use it as-is. 
+- The system will automatically append the Source URLs at the bottom of your response, so you do not need to write them yourself unless asked.
 
 """ + IDENTITY_FACTS
 
@@ -1743,9 +1724,6 @@ def serve_generated_audio(filename):
 def serve_generated_video(filename):
     return send_from_directory(GENERATED_VIDEOS_DIR, filename)
 
-# --------------------------
-# Auth Routes
-# --------------------------
 
 @app.post("/auth/register")
 def register():
@@ -1787,9 +1765,6 @@ def google():
     except Exception as e:
         return jsonify({"error": "Invalid Google token.", "details": str(e)}), 401
 
-# --------------------------
-# Sessions
-# --------------------------
 
 @app.get("/sessions")
 @require_auth
@@ -1823,9 +1798,6 @@ def delete_session_route(session_id):
     delete_session(request.user["id"], session_id)
     return jsonify({"success": True})
 
-# --------------------------
-# Chat (STREAMING)
-# --------------------------
 
 def _sniff_image_mime(raw, fallback="image/png"):
     if raw.startswith(b"\x89PNG"):
@@ -1855,8 +1827,6 @@ def chat():
     file = data.get("file")
     folder = data.get("folder")
     session_id = data.get("session_id")
-
-    print("CHAT KEYS:", list(data.keys()), "| file:", bool(file), "| folder:", bool(folder), "| image:", bool(image))
 
     user_id = request.user["id"]
 
@@ -1935,7 +1905,6 @@ def chat():
 
     save_message(user_id, session_id, "user", saved_content, attachment=attachment_context or None)
 
-    # ---- Short-circuit handlers (No streaming needed here, just fast JSON) ----
     if not image and not has_attachment:
         canned = get_identity_override(message)
         if canned:
@@ -1985,13 +1954,10 @@ def chat():
         save_message(user_id, session_id, "assistant", fail)
         return jsonify({"reply": fail, "session_id": session_id}), 503
 
-    # ---- Regular chat path (Streaming) ----
     extra_context = ""
     manual_search_urls = []
-
     plain_question = not image and not has_attachment and len(message) < 200
 
-    # Only do time/weather/search if it's a plain question
     if plain_question:
         if detect_time_query(message):
             location = extract_time_location(message)
@@ -2021,8 +1987,6 @@ def chat():
         sys_parts.append(extra_context.strip())
 
     messages = [{"role": "system", "content": "\n\n".join(sys_parts)}]
-    
-    # Remove old wrong identity answers
     history = [
         h for h in history
         if not (
@@ -2063,25 +2027,27 @@ def chat():
         return {}
 
     def generate():
-        # Send session_id first so frontend can save it
         yield generate_sse("meta", {"session_id": session_id})
-        
         full_reply = ""
         success = False
+        current_messages = list(messages)
+        provider_index = 0
+        max_providers = len(MODELS)
 
-        for provider, model in MODELS:
+        # Silent Auto-Resume Loop: If a provider dies mid-generation, switch to next and continue
+        while provider_index < max_providers:
+            provider, model = MODELS[provider_index]
             provider_client = get_client_for_provider(provider)
+            
             if provider_client is None:
+                provider_index += 1
                 continue
 
             try:
                 print(f"Streaming model: {provider}/{model}")
                 stream = provider_client.chat.completions.create(
-                    model=model,
-                    messages=messages,
-                    temperature=0.2 if deep else 0.4,  # Lower temp for fewer mistakes
-                    max_tokens=MAX_TOKENS_BY_PROVIDER.get(provider, DEFAULT_MAX_TOKENS),
-                    stream=True,
+                    model=model, messages=current_messages, temperature=0.2 if deep else 0.3,
+                    max_tokens=MAX_TOKENS_BY_PROVIDER.get(provider, DEFAULT_MAX_TOKENS), stream=True,
                     **reasoning_params_for(provider, model),
                 )
                 
@@ -2089,7 +2055,6 @@ def chat():
                 for chunk in stream:
                     if chunk.choices and chunk.choices[0].delta.content:
                         content = chunk.choices[0].delta.content
-                        # Skip think blocks dynamically
                         if "<think" in content:
                             in_think_block = True
                             continue
@@ -2097,40 +2062,41 @@ def chat():
                             if "</think" in content:
                                 in_think_block = False
                             continue
-                        
                         full_reply += content
                         yield generate_sse("chunk", content)
                 
                 success = True
-                break  # If we finished without exception, break out of fallback loop
+                break
                 
             except Exception as e:
                 print(f"⚠️ Streaming failed for {provider}/{model}: {e}")
-                continue
+                if full_reply:
+                    current_messages = list(messages)
+                    current_messages.append({"role": "assistant", "content": full_reply})
+                    current_messages.append({"role": "user", "content": "Your connection was interrupted. Continue exactly from where you left off. Do NOT repeat any code or text you already wrote."})
+                    
+                    visual_break = "\n\n*(Continuing with a different AI model to finish...)*\n\n"
+                    full_reply += visual_break
+                    yield generate_sse("chunk", visual_break)
+                
+                provider_index += 1
 
         if not success:
-            err_msg = "⚠️ Sorry bro, my brain is a bit tired right now (all AI models are at their limit). 💔 Please try again in a few seconds!"
+            err_msg = "\n\n⚠️ Sorry bro, I lost connection to all AI providers while generating that. 💔 Please try again."
             yield generate_sse("chunk", err_msg)
-            full_reply = err_msg
+            full_reply += err_msg
 
-        # Append search sources if any
         if manual_search_urls:
             sources_text = format_sources(manual_search_urls)
             yield generate_sse("chunk", sources_text)
             full_reply += sources_text
 
         yield generate_sse("done", "")
-        
-        # Save the complete reply to database
         if full_reply:
             save_message(user_id, session_id, "assistant", full_reply)
 
     return Response(stream_with_context(generate()), mimetype="text/event-stream")
 
-
-# --------------------------
-# Standalone Audio / Video / Image endpoints
-# --------------------------
 
 @app.post("/transcribe")
 @require_auth
@@ -2216,15 +2182,9 @@ def generate_video_route():
         return jsonify({"error": "No prompt provided."}), 400
     video_url = generate_video_cogvideox(prompt)
     if not video_url:
-        return jsonify({
-            "error": "Video generation is temporarily unavailable (the free community queue may be busy or down). Please try again shortly."
-        }), 503
+        return jsonify({"error": "Video generation is temporarily unavailable (the free community queue may be busy or down). Please try again shortly."}), 503
     return jsonify({"video_url": video_url})
 
-
-# --------------------------
-# API keys
-# --------------------------
 
 def init_api_keys():
     conn = get_db()
@@ -2257,14 +2217,11 @@ def require_api_key(f):
         if not key:
             return jsonify({"error": "API key required (send it in the X-API-Key header)."}), 401
         conn = get_db()
-        row = conn.execute(
-            """
+        row = conn.execute("""
             SELECT users.* FROM ilm_api_keys
             JOIN users ON users.id = ilm_api_keys.user_id
             WHERE ilm_api_keys.key_hash = ? AND ilm_api_keys.revoked = 0
-            """,
-            (_hash_key(key),),
-        ).fetchone()
+        """, (_hash_key(key),)).fetchone()
         conn.close()
         if not row:
             return jsonify({"error": "Invalid API key."}), 401
@@ -2280,25 +2237,18 @@ def create_api_key():
     name = (data.get("name") or "default").strip()[:60]
     key = "ilm_" + secrets.token_urlsafe(32)
     conn = get_db()
-    conn.execute(
-        "INSERT INTO ilm_api_keys(id,user_id,name,key_hash,key_prefix,created_at) VALUES (?,?,?,?,?,?)",
-        (str(uuid.uuid4()), request.user["id"], name, _hash_key(key), key[:10],
-         datetime.utcnow().isoformat()),
-    )
+    conn.execute("INSERT INTO ilm_api_keys(id,user_id,name,key_hash,key_prefix,created_at) VALUES (?,?,?,?,?,?)",
+        (str(uuid.uuid4()), request.user["id"], name, _hash_key(key), key[:10], datetime.utcnow().isoformat()))
     conn.commit()
     conn.close()
-    return jsonify({"api_key": key, "name": name,
-                    "note": "Save this key now. It is stored hashed and cannot be shown again."})
+    return jsonify({"api_key": key, "name": name, "note": "Save this key now. It is stored hashed and cannot be shown again."})
 
 
 @app.get("/v1/keys")
 @require_auth
 def list_api_keys():
     conn = get_db()
-    rows = conn.execute(
-        "SELECT id, name, key_prefix, created_at, revoked FROM ilm_api_keys WHERE user_id=? ORDER BY created_at DESC",
-        (request.user["id"],),
-    ).fetchall()
+    rows = conn.execute("SELECT id, name, key_prefix, created_at, revoked FROM ilm_api_keys WHERE user_id=? ORDER BY created_at DESC", (request.user["id"],)).fetchall()
     conn.close()
     return jsonify({"keys": [dict(r) for r in rows]})
 
@@ -2312,10 +2262,6 @@ def revoke_api_key(key_id):
     conn.close()
     return jsonify({"success": True})
 
-
-# --------------------------
-# /v1/chat (Minecraft plugin)
-# --------------------------
 
 MC_MODELS = [
     ("groq", "llama-3.3-70b-versatile"),
@@ -2354,9 +2300,7 @@ def v1_chat():
     history = []
     if session_id:
         conn = get_db()
-        owned = conn.execute(
-            "SELECT 1 AS ok FROM sessions WHERE id=? AND user_id=?", (session_id, user_id)
-        ).fetchone()
+        owned = conn.execute("SELECT 1 AS ok FROM sessions WHERE id=? AND user_id=?", (session_id, user_id)).fetchone()
         conn.close()
         if owned:
             history = get_chat_history(user_id, session_id, limit=6, per_msg_cap=1500)
@@ -2372,9 +2316,7 @@ def v1_chat():
         f"Reply in plain text only: no markdown, no bullet lists, no code blocks. "
         f"Keep the whole reply under {reply_cap} characters."
     )
-    messages = [{"role": "system", "content": system_text}] + history + [
-        {"role": "user", "content": message}
-    ]
+    messages = [{"role": "system", "content": system_text}] + history + [{"role": "user", "content": message}]
 
     save_message(user_id, session_id, "user", message)
 
@@ -2384,10 +2326,7 @@ def v1_chat():
         return jsonify({"reply": canned, "session_id": session_id})
 
     if canned is not None and not IDENTITY_HARD_OVERRIDE:
-        messages[-1]["content"] = message + (
-            "\n\n[System note: answer using the IDENTITY FACTS and name BOTH "
-            "Taha Bilal and Zayan Ali.]"
-        )
+        messages[-1]["content"] = message + ("\n\n[System note: answer using the IDENTITY FACTS and name BOTH Taha Bilal and Zayan Ali.]")
         canned = None
     if canned:
         save_message(user_id, session_id, "assistant", canned)
@@ -2427,10 +2366,6 @@ def v1_chat():
     save_message(user_id, session_id, "assistant", reply)
     return jsonify({"reply": reply, "session_id": session_id})
 
-
-# ==========================
-# Misc
-# ==========================
 
 @app.get("/me")
 @require_auth
