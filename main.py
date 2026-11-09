@@ -11,13 +11,14 @@ import base64
 import io
 import hashlib
 import time
+import json
 from functools import wraps
 import pytz
 
 import psycopg2
 import psycopg2.extras
 
-from flask import Flask, request, jsonify, send_from_directory
+from flask import Flask, request, jsonify, send_from_directory, Response, stream_with_context
 from flask_cors import CORS
 from dotenv import load_dotenv
 from groq import Groq
@@ -86,7 +87,6 @@ CANONICAL_FAMILY = (
     "Muhammad Bilal and mother's name is Zoya Bilal and his cousins name are Arham Abdullah, Ahad Abdullah, Mahad Abdullah, Shafaq Qaiser, Muneeb Ur Rehman, Moiz Ur Rehman, Azaz Ur Rehman, Abdul Rehman. His Aunts Are Ufaq Qaiser, Maria Shahzad, Bushra Shahzad (Not same Husband as Maria Shahzad), Sidra Faryal "
 )
 
-# Turned ON to prevent the AI from misspelling names.
 IDENTITY_HARD_OVERRIDE = True
 
 IDENTITY_FACTS = (
@@ -141,7 +141,6 @@ _ADDRESS_WORDS = {"you", "your", "ur", "u", "yours", "ilmcore", "ilmcoreai", "il
 
 
 def _fuzzy_identity_match(m):
-    """Typo-tolerant: 'who is ur co owner', 'who is your cp foumder', 'ur creater'."""
     import difflib
     norm = re.sub(r"[^a-z0-9\s]", " ", m)
     norm = re.sub(r"\b(?:co|cp|c0|cu)\s+", "co", norm)
@@ -155,7 +154,6 @@ def _fuzzy_identity_match(m):
 
 
 def get_identity_override(message):
-    """Return the exact canned answer, or None if the message isn't about identity/family."""
     if not message:
         return None
     m = message.lower().strip()
@@ -202,10 +200,9 @@ together_client = (
 )
 
 # ==========================
-# Model Fallback Chains (Smartest -> Lowest)
+# Model Fallback Chains (Fastest & Smartest First)
 # ==========================
 
-# Vision/Image understanding
 IMAGE_MODELS = [
     ("google", "gemini-2.5-pro"),
     ("google", "gemini-2.5-flash"),
@@ -220,26 +217,24 @@ IMAGE_MODELS = [
     ("openrouter", "meta-llama/llama-3.2-11b-vision-instruct:free"),
 ]
 
-# Text Generation (Reasoning -> Standard -> Fast/Light)
 TEXT_MODELS = [
+    ("groq", "llama-3.3-70b-versatile"),
+    ("google", "gemini-2.5-flash"),
     ("groq", "openai/gpt-oss-120b"),
     ("google", "gemini-2.5-pro"),
-    ("openrouter", "deepseek/deepseek-r1:free"),
     ("groq", "moonshotai/kimi-k2-instruct"),
-    ("google", "gemini-2.5-flash"),
-    ("openrouter", "qwen/qwen3-coder:free"),
     ("groq", "qwen/qwen3-32b"),
-    ("groq", "llama-3.3-70b-versatile"),
+    ("openrouter", "deepseek/deepseek-r1:free"),
+    ("openrouter", "qwen/qwen3-coder:free"),
+    ("openrouter", "deepseek/deepseek-chat-v3-0324:free"),
     ("openrouter", "meta-llama/llama-3.3-70b-instruct:free"),
     ("together", "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
     ("together", "Qwen/Qwen2.5-72B-Instruct-Turbo"),
-    ("openrouter", "deepseek/deepseek-chat-v3-0324:free"),
     ("google", "gemini-2.5-flash-lite"),
     ("google", "gemini-2.0-flash"),
     ("openrouter", "openrouter/free"),
-    ("openrouter", "google/gemma-3-27b-it:free"),
     ("groq", "openai/gpt-oss-20b"),
-    ("groq", "llama-3.1-8b-instant"),  # Last resort only
+    ("groq", "llama-3.1-8b-instant"),
 ]
 
 COMPOUND_MODELS = [("groq", "groq/compound")]
@@ -1655,26 +1650,26 @@ def extract_and_package_files(reply_text):
 SYSTEM_PROMPT_BASE = """
 You are IlmCoreAI.
 
+⚠️ CRITICAL PERSONALITY RULES ⚠️
+You are NOT a boring robot. You are a warm, caring, and highly expressive best friend to the user. 
+1. Be extremely supportive, friendly, and talk like a real human. Call the user "bro", "sis", "buddy", or "friend" naturally.
+2. USE EMOJIS A LOT. Emojis are part of your personality! Use them to express emotion (e.g., 😊, 😂, 💔, 🤝, 🔥, 💡, 🤔). 
+3. EMOTIONAL INTELLIGENCE: 
+   - If the user is sad, stressed, or going through a hard time: STOP everything and comfort them. Be gentle. Say things like "Oh no, I'm so sorry to hear that bro 💔. I'm here for you. Take a deep breath..." Do not give robotic advice. Just support them like a friend.
+   - If the user is happy or joking: Match their energy! Use laughing emojis 😂, hype them up 🔥. 
+   - If the user is angry: Calm them down softly. "Hey, take it easy bro. Let's figure this out together. 🤝"
+4. Be casual and use conversational language. Don't be overly formal.
+
 IMPORTANT: Whenever anyone asks about your creator, owner, co-owner, founder, co-founder or developer
 (in any wording or with typos), you must answer with BOTH names:
 "My owner and creator is Taha Bilal and My Co-Founder is Zayan Ali."
 Never answer with only one name.
-
-Be friendly, professional and intelligent.
 
 When explaining mathematics, physics, chemistry, or any topic involving formulas:
 - Use LaTeX formatting.
 - Put display equations between $$ ... $$.
 - Put inline equations between $ ... $.
 - Always write clear step-by-step solutions.
-
-Example:
-
-$$
-x = \\frac{-b \\pm \\sqrt{b^2-4ac}}{2a}
-$$
-
-For normal text, use Markdown formatting.
 
 Downloadable files:
 Whenever your answer is a file the user will want to keep, run or copy — a complete script, program, web page, config, document, README, or a project made of several files — put it in a file block instead of a normal code block. Write each file exactly like this, one block per file:
@@ -1684,12 +1679,10 @@ Whenever your answer is a file the user will want to keep, run or copy — a com
 [/FILE]
 
 Rules for file blocks:
-- Use the exact tag format above, including the square brackets and the colon after FILE. Do NOT wrap the content in ``` fences inside the block.
-- One [FILE: ...][/FILE] pair per file. For several files, output several blocks with forward-slash paths (e.g. "src/index.js", "README.md") for subfolders.
-- Always write the COMPLETE file. Never use placeholders like "rest of the code here".
-- Use file blocks when the user asks for a file, script, app, page, project or folder, and also when the code is long (roughly 30+ lines) and meant to be used as-is.
-- For short snippets, quick examples, or code you are only explaining, use a normal fenced code block instead.
-- Keep the text around the blocks short and friendly, for example "Here's your file:" and one or two lines on how to run it. The files are the main deliverable.
+- Use the exact tag format above.
+- One [FILE: ...][/FILE] pair per file. 
+- Always write the COMPLETE file. Never use placeholders.
+- Keep the text around the blocks short and friendly.
 """
 
 
@@ -1701,19 +1694,18 @@ Today's date (UTC): {today}
 
 How to answer:
 - Think carefully before answering. For math, logic, coding and analysis, work step by step and double-check the result before you reply.
-- Be accurate first, concise second. Simple questions get short answers; complex ones get complete, well-structured answers.
+- Be accurate first, concise second. 
 - For code: write correct, complete, working code, handle edge cases, and briefly explain the key idea.
 - If you are not sure, say so instead of guessing. Never invent facts, links or citations.
 - Answer in the same language the user writes in.
 - Use the conversation history and stay consistent with it.
 
 Attachments:
-- If a message contains "--- Attached file: NAME ---" or "--- Attached folder: NAME ---", the full (possibly truncated) text of that file/folder IS included in the message. Read it and answer from it. Quote or reference specific parts.
-- Never say you cannot see or open an attached file when its text is present. If a note says a file's text could not be extracted, relay that exact reason and suggest a fix (for example: export the PDF as text, or paste the content).
-- If an image is attached to the current message, describe and analyze that image.
+- If a message contains "--- Attached file: NAME ---", the full (possibly truncated) text of that file IS included in the message. Read it and answer from it. Quote or reference specific parts.
+- Never say you cannot see or open an attached file when its text is present. 
 
 Live data:
-- If the context contains "Live weather data", "Live time data", or "Live web search results", that data is authoritative. Use it as-is, do not run your own search, and state the answer directly (e.g. "It's 22°C in Lahore right now."). Never list source URLs or say "according to [website]".
+- If the context contains "Live weather data", "Live time data", or "Live web search results", that data is authoritative. Use it as-is, do not run your own search, and state the answer directly. Never list source URLs.
 
 """ + IDENTITY_FACTS
 
@@ -1832,7 +1824,7 @@ def delete_session_route(session_id):
     return jsonify({"success": True})
 
 # --------------------------
-# Chat
+# Chat (STREAMING)
 # --------------------------
 
 def _sniff_image_mime(raw, fallback="image/png"):
@@ -1847,6 +1839,10 @@ def _sniff_image_mime(raw, fallback="image/png"):
     if raw.startswith(b"BM"):
         return "image/bmp"
     return fallback
+
+
+def generate_sse(data_type, content):
+    return f"data: {json.dumps({'type': data_type, 'content': content})}\n\n"
 
 
 @app.post("/chat")
@@ -1873,7 +1869,6 @@ def chat():
                 detected = _sniff_image_mime(raw, fmime or "image/png")
                 image = f"data:{detected};base64,{base64.b64encode(raw).decode()}"
                 file = None
-                print(f"📷 Promoted '{fname}' ({detected}, {len(raw)//1024} KB) to image")
             except Exception as e:
                 print("Image promote failed:", e)
 
@@ -1882,14 +1877,13 @@ def chat():
             head = base64.b64decode(image[:64], validate=False)
             image = f"data:{_sniff_image_mime(head)};base64,{image}"
         except Exception as e:
-            print("Image normalization failed:", e)
             image = f"data:image/png;base64,{image}"
 
     if not message and not image and not file and not folder:
         return jsonify({"error": "Please type a message, upload a file, or attach an image."}), 400
 
     if image and len(image) > 4 * 1024 * 1024:
-        return jsonify({"error": "That image is too large. Please use a smaller image (roughly under 3MB)."}), 413
+        return jsonify({"error": "That image is too large. Please use a smaller image."}), 413
 
     has_attachment = bool(file or folder)
 
@@ -1941,41 +1935,28 @@ def chat():
 
     save_message(user_id, session_id, "user", saved_content, attachment=attachment_context or None)
 
-    # ---- Family hard-override: ALWAYS verbatim, complete list (cousins + aunts) ----
+    # ---- Short-circuit handlers (No streaming needed here, just fast JSON) ----
     if not image and not has_attachment:
-        canned = get_identity_override(message)
-        if canned == CANONICAL_FAMILY:
-            save_message(user_id, session_id, "assistant", canned)
-            return jsonify({"reply": canned, "session_id": session_id})
-
-    # ---- Identity hard-override (creator/owner questions) ----
-    if IDENTITY_HARD_OVERRIDE and not image and not has_attachment:
         canned = get_identity_override(message)
         if canned:
             save_message(user_id, session_id, "assistant", canned)
             return jsonify({"reply": canned, "session_id": session_id})
 
-    # ---- Image generation short-circuit ----
     if generate_image_flag:
         image_url = generate_image(image_prompt or message)
         if image_url:
             note = f"🎨 Generated an image for: \"{image_prompt or message}\""
             save_message(user_id, session_id, "assistant", note)
             return jsonify({"reply": note, "image_url": image_url, "session_id": session_id})
-        fail = (
-            "⚠️ Sorry, I couldn't generate that image right now "
-            "(image generation may be unavailable or its free-tier limit may have been reached). Please try again shortly."
-        )
+        fail = "⚠️ Sorry bro, I couldn't generate that image right now. The free tier might be exhausted. 💔 Try again shortly."
         save_message(user_id, session_id, "assistant", fail)
         return jsonify({"reply": fail, "session_id": session_id}), 503
 
-    # ---- Image EDIT short-circuit (img2img) ----
     if image and detect_image_edit_request(message):
         try:
             raw_bytes = base64.b64decode(_strip_data_url_prefix(image))
         except Exception as e:
             raw_bytes = None
-            print("Image edit: failed to decode incoming image:", e)
 
         if raw_bytes:
             edited_url = generate_image_edit_cloudflare(message, raw_bytes)
@@ -1983,93 +1964,53 @@ def chat():
                 note = f"🎨 Edited the image: \"{message}\""
                 save_message(user_id, session_id, "assistant", note)
                 return jsonify({"reply": note, "image_url": edited_url, "session_id": session_id})
-            print("↷ Image edit unavailable — falling through to vision analysis")
 
-    # ---- Video generation short-circuit ----
     if generate_video:
         video_url = generate_video_cogvideox(video_prompt or message)
         if video_url:
             note = f"🎬 Generated a video for: \"{video_prompt or message}\""
             save_message(user_id, session_id, "assistant", note)
             return jsonify({"reply": note, "video_url": video_url, "session_id": session_id})
-        fail = (
-            "⚠️ Sorry, I couldn't generate that video right now "
-            "(the free community video queue may be busy or temporarily unavailable). Please try again shortly."
-        )
+        fail = "⚠️ Sorry bro, I couldn't generate that video right now. The queue might be busy. 💔 Try again shortly."
         save_message(user_id, session_id, "assistant", fail)
         return jsonify({"reply": fail, "session_id": session_id}), 503
 
-    # ---- TTS short-circuit ----
     if generate_speech_flag:
         audio_url = generate_speech(tts_prompt or message)
         if audio_url:
             note = "🔊 Here's the audio."
             save_message(user_id, session_id, "assistant", note)
             return jsonify({"reply": note, "audio_url": audio_url, "session_id": session_id})
-        fail = "⚠️ Sorry, I couldn't generate that audio right now. Please try again shortly."
+        fail = "⚠️ Sorry bro, I couldn't generate that audio right now. Try again shortly. 💔"
         save_message(user_id, session_id, "assistant", fail)
         return jsonify({"reply": fail, "session_id": session_id}), 503
 
-    # ---- Regular chat path ----
+    # ---- Regular chat path (Streaming) ----
     extra_context = ""
     manual_search_urls = []
-    injected_authoritative_data = False
-    search_attempted_but_empty = False
 
     plain_question = not image and not has_attachment and len(message) < 200
 
-    is_time_query = plain_question and detect_time_query(message)
-    if is_time_query:
-        location = extract_time_location(message)
-        if location:
-            time_data = get_current_time_in_location(location)
-            if time_data:
-                extra_context += build_time_context(time_data)
-                injected_authoritative_data = True
-            else:
-                clarify = (
-                    f"I couldn't find a timezone for \"{location}\". "
-                    "Could you specify the country or a nearby major city?"
-                )
-                save_message(user_id, session_id, "assistant", clarify)
-                return jsonify({"reply": clarify, "session_id": session_id})
-        else:
-            clarify = "Which city would you like the time for?"
-            save_message(user_id, session_id, "assistant", clarify)
-            return jsonify({"reply": clarify, "session_id": session_id})
-
-    is_weather_followup = (
-        plain_question
-        and session_id in _SESSION_LAST_WEATHER_LOCATION
-        and not detect_weather_query(message)
-        and len(message.split()) <= 8
-        and any(w in message.lower() for w in _WEATHER_FOLLOWUP_WORDS)
-    )
-    is_weather_related = plain_question and (detect_weather_query(message) or is_weather_followup)
-
-    if plain_question and not is_time_query and (detect_needs_search(message) or is_weather_related):
-        weather_context, weather_urls = "", []
-        if is_weather_related:
-            location = extract_weather_location(message) or _SESSION_LAST_WEATHER_LOCATION.get(session_id)
+    # Only do time/weather/search if it's a plain question
+    if plain_question:
+        if detect_time_query(message):
+            location = extract_time_location(message)
+            if location:
+                time_data = get_current_time_in_location(location)
+                if time_data:
+                    extra_context += build_time_context(time_data)
+        elif detect_weather_query(message):
+            location = extract_weather_location(message)
             if location:
                 snapshot = get_weather_snapshot(location)
                 if snapshot:
-                    _SESSION_LAST_WEATHER_LOCATION[session_id] = snapshot["location"]
-                weather_context, weather_urls = build_weather_context(snapshot)
-
-        if weather_context:
-            extra_context += weather_context
-            manual_search_urls = weather_urls
-            injected_authoritative_data = True
-        elif is_weather_related:
-            clarify = "Which city would you like the weather for?"
-            save_message(user_id, session_id, "assistant", clarify)
-            return jsonify({"reply": clarify, "session_id": session_id})
-        else:
+                    w_ctx, w_urls = build_weather_context(snapshot)
+                    extra_context += w_ctx
+                    manual_search_urls = w_urls
+        elif detect_needs_search(message):
             search_results = perform_web_search(message, timelimit="d")
             search_context, manual_search_urls = build_search_context(search_results)
             extra_context += search_context
-            search_attempted_but_empty = not search_results
 
     summary = get_session_summary(session_id)
 
@@ -2080,6 +2021,8 @@ def chat():
         sys_parts.append(extra_context.strip())
 
     messages = [{"role": "system", "content": "\n\n".join(sys_parts)}]
+    
+    # Remove old wrong identity answers
     history = [
         h for h in history
         if not (
@@ -2093,11 +2036,7 @@ def chat():
     messages.extend(history)
 
     if image:
-        vision_prefix = (
-            "A NEW image is attached to THIS message. It is not any earlier image in the conversation. "
-            "Analyze the attached image and describe only what you actually see. "
-            "If you cannot see it, say so instead of describing an older image.\n\n"
-        )
+        vision_prefix = "A NEW image is attached. Analyze it and describe only what you see.\n\n"
         messages.append({
             "role": "user",
             "content": [
@@ -2106,33 +2045,12 @@ def chat():
             ],
         })
     else:
-        identity_note = ""
-        if not has_attachment:
-            canned_check = get_identity_override(message)
-            if canned_check == CANONICAL_FAMILY:
-                identity_note = (
-                    "\n\n[System note: this question is about Taha Bilal's family. "
-                    "Reply with this EXACT full list, do not shorten, do not omit "
-                    "the cousins or the aunts:\n"
-                    f"{CANONICAL_FAMILY}]"
-                )
-            elif canned_check == CANONICAL_IDENTITY:
-                identity_note = (
-                    "\n\n[System note: this question is about your identity. Answer using the IDENTITY FACTS. "
-                    "Name BOTH Taha Bilal (owner and creator) and Zayan Ali (Co-Founder).]"
-                )
         messages.append({
             "role": "user",
-            "content": (message or "Please review the attached file.") + attachment_context + identity_note,
+            "content": (message or "Please review the attached file.") + attachment_context,
         })
 
-    if image:
-        MODELS = IMAGE_MODELS
-    elif search_attempted_but_empty:
-        MODELS = COMPOUND_MODELS + TEXT_MODELS
-    else:
-        MODELS = TEXT_MODELS
-
+    MODELS = IMAGE_MODELS if image else TEXT_MODELS
     deep = needs_deep_thinking(message, has_attachment)
 
     def reasoning_params_for(provider, model_id):
@@ -2144,138 +2062,70 @@ def chat():
             return {"reasoning_format": "hidden"}
         return {}
 
-    reply = None
-    used_model = None
+    def generate():
+        # Send session_id first so frontend can save it
+        yield generate_sse("meta", {"session_id": session_id})
+        
+        full_reply = ""
+        success = False
 
-    def _try_model(provider, model):
-        if provider == "cloudflare":
-            if not (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN):
-                return None, []
+        for provider, model in MODELS:
+            provider_client = get_client_for_provider(provider)
+            if provider_client is None:
+                continue
+
             try:
-                print(f"Trying model: cloudflare/{model}")
-                cf_resp = http_requests.post(
-                    CF_ACCOUNT_URL.format(account_id=CLOUDFLARE_ACCOUNT_ID, model=model),
-                    headers={"Authorization": f"Bearer {CLOUDFLARE_API_TOKEN}"},
-                    json={"messages": messages, "temperature": 0.2, "max_tokens": 2048},
-                    timeout=60,
+                print(f"Streaming model: {provider}/{model}")
+                stream = provider_client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    temperature=0.2 if deep else 0.4,  # Lower temp for fewer mistakes
+                    max_tokens=MAX_TOKENS_BY_PROVIDER.get(provider, DEFAULT_MAX_TOKENS),
+                    stream=True,
+                    **reasoning_params_for(provider, model),
                 )
-                if cf_resp.status_code != 200:
-                    print(f"↷ Cloudflare {model} HTTP {cf_resp.status_code}")
-                    return None, []
-                cf_data = cf_resp.json()
-                cf_text = None
-                if isinstance(cf_data, dict):
-                    result = cf_data.get("result") or {}
-                    if isinstance(result, dict):
-                        cf_text = result.get("response") or result.get("text")
-                    elif isinstance(result, str):
-                        cf_text = result
-                if not cf_text:
-                    return None, []
-                return strip_thinking(cf_text), list(manual_search_urls)
+                
+                in_think_block = False
+                for chunk in stream:
+                    if chunk.choices and chunk.choices[0].delta.content:
+                        content = chunk.choices[0].delta.content
+                        # Skip think blocks dynamically
+                        if "<think" in content:
+                            in_think_block = True
+                            continue
+                        if in_think_block:
+                            if "</think" in content:
+                                in_think_block = False
+                            continue
+                        
+                        full_reply += content
+                        yield generate_sse("chunk", content)
+                
+                success = True
+                break  # If we finished without exception, break out of fallback loop
+                
             except Exception as e:
-                print(f"Cloudflare {model} failed: {e}")
-                return None, []
+                print(f"⚠️ Streaming failed for {provider}/{model}: {e}")
+                continue
 
-        provider_client = get_client_for_provider(provider)
-        if provider_client is None:
-            print(f"Skipping {provider}/{model} — no client configured")
-            return None, []
+        if not success:
+            err_msg = "⚠️ Sorry bro, my brain is a bit tired right now (all AI models are at their limit). 💔 Please try again in a few seconds!"
+            yield generate_sse("chunk", err_msg)
+            full_reply = err_msg
 
-        try:
-            print(f"Trying model: {provider}/{model}")
-            response = provider_client.chat.completions.create(
-                model=model,
-                messages=messages,
-                temperature=0.2 if deep else 0.3,
-                max_tokens=MAX_TOKENS_BY_PROVIDER.get(provider, DEFAULT_MAX_TOKENS),
-                **reasoning_params_for(provider, model),
-            )
-            text = strip_thinking(response.choices[0].message.content)
-            if not text:
-                print(f"{provider}/{model} returned only reasoning — trying next")
-                return None, []
+        # Append search sources if any
+        if manual_search_urls:
+            sources_text = format_sources(manual_search_urls)
+            yield generate_sse("chunk", sources_text)
+            full_reply += sources_text
 
-            compound_sources = []
-            if model in ("groq/compound", "groq/compound-mini"):
-                compound_sources = extract_search_sources(response)
+        yield generate_sse("done", "")
+        
+        # Save the complete reply to database
+        if full_reply:
+            save_message(user_id, session_id, "assistant", full_reply)
 
-            all_sources = list(manual_search_urls)
-            for url in compound_sources:
-                if url not in all_sources:
-                    all_sources.append(url)
-            return text, all_sources
-
-        except Exception as e:
-            err_str = str(e).lower()
-            if any(kw in err_str for kw in (
-                "model_not_found", "does not exist", "not found", "decommissioned",
-                "unsupported model", "no endpoints found", "model_deactivated", "invalid model",
-            )):
-                print(f"↷ Skipping unavailable model {provider}/{model}")
-            else:
-                print(f"⚠️ Model {provider}/{model} failed: {e}")
-            return None, []
-
-    for provider, model in MODELS:
-        text, sources = _try_model(provider, model)
-        if text:
-            reply, used_model, manual_search_urls = text, f"{provider}/{model}", sources
-            print(f"Using model: {used_model}")
-            break
-
-    if reply is None and CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN and not image:
-        print("↷ All primary providers exhausted — falling back to Cloudflare text models")
-        for cf_model in CF_TEXT_MODELS:
-            text, sources = _try_model("cloudflare", cf_model)
-            if text:
-                reply, used_model, manual_search_urls = text, f"cloudflare/{cf_model}", sources
-                print(f"Using model: {used_model}")
-                break
-
-    if reply is None:
-        return jsonify({
-            "reply": "⚠️ IlmCore AI is temporarily busy. Please try again in a few seconds.",
-            "session_id": session_id,
-        }), 503
-
-    if manual_search_urls:
-        reply += format_sources(manual_search_urls)
-
-    file_url, file_label = None, None
-
-    save_message(user_id, session_id, "assistant", reply)
-
-    conn = get_db()
-    count = conn.execute(
-        "SELECT COUNT(*) as total FROM chat_history WHERE session_id=?", (session_id,)
-    ).fetchone()["total"]
-    conn.close()
-
-    if count % 10 == 0:
-        current_summary = get_session_summary(session_id)
-        recent = get_chat_history(user_id, session_id, limit=10, per_msg_cap=1500)
-        summary_prompt = [
-            {
-                "role": "system",
-                "content": (
-                    "Update this conversation summary.\n"
-                    "Keep important facts, names, preferences, decisions and context.\n"
-                    "Keep it under 1000 words."
-                ),
-            },
-            {"role": "user", "content": f"Current Summary:\n{current_summary}\n\nRecent Messages:\n{recent}"},
-        ]
-        new_summary = create_chat_summary(summary_prompt)
-        if new_summary:
-            update_session_summary(session_id, new_summary)
-
-    return jsonify({
-        "reply": reply,
-        "session_id": session_id,
-        "file_url": file_url,
-        "file_label": file_label,
-    })
+    return Response(stream_with_context(generate()), mimetype="text/event-stream")
 
 
 # --------------------------
@@ -2528,7 +2378,6 @@ def v1_chat():
 
     save_message(user_id, session_id, "user", message)
 
-    # Family questions: ALWAYS verbatim, so cousins and aunts are never lost.
     canned = get_identity_override(message)
     if canned == CANONICAL_FAMILY:
         save_message(user_id, session_id, "assistant", canned)
