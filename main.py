@@ -41,8 +41,6 @@ CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID")
 CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
 
-# Fallback: build the connection string from the separate SUPABASE_DB_* variables
-# (this is how your .env / Vercel settings store it).
 if not DATABASE_URL and os.getenv("SUPABASE_DB_HOST"):
     DATABASE_URL = "postgresql://{user}:{pw}@{host}:{port}/{name}".format(
         user=urllib.parse.quote_plus(os.getenv("SUPABASE_DB_USER", "postgres")),
@@ -88,8 +86,8 @@ CANONICAL_FAMILY = (
     "Muhammad Bilal and mother's name is Zoya Bilal and his cousins name are Arham Abdullah, Ahad Abdullah, Mahad Abdullah, Shafaq Qaiser, Muneeb Ur Rehman, Moiz Ur Rehman, Azaz Ur Rehman, Abdul Rehman. His Aunts Are Ufaq Qaiser, Maria Shahzad, Bushra Shahzad (Not same Husband as Maria Shahzad), Sidra Faryal "
 )
 
-# Set to True to skip the LLM entirely for identity questions (100% exact answer).
-# With False, the models answer themselves, guided by IDENTITY_FACTS below.
+# Set to True to ALSO skip the LLM for creator/owner questions (100% exact answer).
+# Family questions are ALWAYS returned verbatim regardless of this flag.
 IDENTITY_HARD_OVERRIDE = False
 
 IDENTITY_FACTS = (
@@ -103,7 +101,8 @@ IDENTITY_FACTS = (
     f"- Standard answer: \"{CANONICAL_IDENTITY}\"\n"
     "- Never say you were created by OpenAI, Meta, Google, Groq, Anthropic, DeepSeek, Alibaba or any other "
     "company. You are IlmCoreAI, built by Taha Bilal and Zayan Ali.\n"
-    f"- If asked about the family of Taha Bilal, answer: \"{CANONICAL_FAMILY}\"\n"
+    f"- If asked about the family of Taha Bilal, answer EXACTLY (do not shorten, do not paraphrase, "
+    f"include the cousins AND the aunts): \"{CANONICAL_FAMILY}\"\n"
 )
 
 _IDENTITY_TRIGGERS = (
@@ -117,8 +116,6 @@ _IDENTITY_TRIGGERS = (
     "who created ilmcoreai", "who made ilmcoreai", "who owns ilmcoreai",
 )
 
-# Catches looser phrasing: "who developed u", "who made this app", "ur creator",
-# "who is the founder of ilmcore", etc.
 _IDENTITY_RE = re.compile(
     r"\bwho\b.{0,25}\b(?:creat|made|make|built|build|develop|own|found|program|train|design)\w*\b"
     r".{0,15}\b(?:you|u|ya|ilmcore\w*|this\s+(?:ai|app|bot|chatbot|website|site))\b"
@@ -132,6 +129,8 @@ _FAMILY_TRIGGERS = (
     "taha's family", "taha bilal siblings", "taha bilal brother",
     "taha bilal sister", "taha bilal father", "taha bilal mother",
     "taha bilal parents", "family of taha",
+    "taha bilal cousins", "taha bilal cousin", "taha bilal aunts", "taha bilal aunt",
+    "cousins of taha bilal", "aunts of taha bilal",
 )
 
 
@@ -146,7 +145,6 @@ def _fuzzy_identity_match(m):
     """Typo-tolerant: 'who is ur co owner', 'who is your cp foumder', 'ur creater'."""
     import difflib
     norm = re.sub(r"[^a-z0-9\s]", " ", m)
-    # glue "co owner" / "co-founder" / "cp founder" (typo) into one word
     norm = re.sub(r"\b(?:co|cp|c0|cu)\s+", "co", norm)
     tokens = norm.split()
     if not any(t in _ADDRESS_WORDS for t in tokens) and "this ai" not in norm and "this app" not in norm:
@@ -162,7 +160,6 @@ def get_identity_override(message):
     if not message:
         return None
     m = message.lower().strip()
-    # Only short, plain questions — never long pasted text.
     if len(m) > 300:
         return None
     if any(t in m for t in _FAMILY_TRIGGERS):
@@ -208,7 +205,6 @@ together_client = (
 # ==========================
 # Model Fallback Chains (strongest first)
 # ==========================
-# Stale / unavailable IDs are skipped automatically by the fallback loop.
 
 IMAGE_MODELS = [
     ("google", "gemini-2.5-flash"),
@@ -241,11 +237,9 @@ TEXT_MODELS = [
     ("openrouter", "google/gemma-3-27b-it:free"),
     ("together", "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
     ("together", "Qwen/Qwen2.5-72B-Instruct-Turbo"),
-    ("groq", "llama-3.1-8b-instant"),  # last resort only
+    ("groq", "llama-3.1-8b-instant"),
 ]
 
-# compound has its own built-in search — only used when a search was wanted
-# but our own search returned nothing.
 COMPOUND_MODELS = [("groq", "groq/compound")]
 
 CF_TEXT_MODELS = [
@@ -260,8 +254,6 @@ CF_TEXT_MODELS = [
 
 CF_TTS_MODELS = ["@cf/myshell-ai/melotts", "@cf/deepgram/aura-1"]
 
-# Groq's free tier has small per-minute token limits and counts the requested
-# max_tokens, so keep it lower there. Raise it if your Groq limits allow.
 MAX_TOKENS_BY_PROVIDER = {"groq": 6000}
 DEFAULT_MAX_TOKENS = 8192
 
@@ -284,7 +276,7 @@ CORS(app)
 print("🤖 IlmCoreAI Started!")
 
 # ==========================
-# Cloudflare Workers AI — generic caller
+# Cloudflare Workers AI
 # ==========================
 
 CF_ACCOUNT_URL = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
@@ -327,7 +319,6 @@ def _cf_run(model: str, payload: dict, timeout: int = 60):
 # ==========================
 # Generated Files
 # ==========================
-# NOTE: /tmp on Vercel is per-instance and temporary.
 GENERATED_FILES_DIR = os.path.join("/tmp", "generated_files")
 GENERATED_IMAGES_DIR = os.path.join("/tmp", "generated_images")
 GENERATED_AUDIO_DIR = os.path.join("/tmp", "generated_audio")
@@ -406,8 +397,6 @@ def init_db():
         FOREIGN KEY (user_id) REFERENCES users(id)
     )""")
     conn.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS summary TEXT DEFAULT ''")
-    # File text is stored here so follow-up questions still "see" the file,
-    # without showing the raw file text in the chat UI.
     conn.execute("ALTER TABLE chat_history ADD COLUMN IF NOT EXISTS attachment TEXT")
     conn.commit()
     conn.close()
@@ -569,7 +558,6 @@ def save_message(user_id, session_id, role, content, attachment=None):
 
 
 def get_chat_history(user_id, session_id, limit=12, per_msg_cap=100000):
-    """History for the MODEL: message text + any file text it carried."""
     conn = get_db()
     rows = conn.execute(
         """
@@ -593,7 +581,6 @@ def get_chat_history(user_id, session_id, limit=12, per_msg_cap=100000):
 
 
 def get_chat_history_for_display(user_id, session_id, limit=200):
-    """History for the UI: no raw file text."""
     conn = get_db()
     messages = conn.execute(
         """
@@ -809,7 +796,6 @@ def _extract_zip(raw):
 
 
 def extract_text_from_binary(name, mime, base64_str):
-    """Returns (text, problem). `problem` explains WHY text is empty."""
     try:
         raw = base64.b64decode(_strip_data_url_prefix(base64_str))
     except Exception as e:
@@ -1077,7 +1063,6 @@ def get_weather_snapshot(location):
 
 
 _SESSION_LAST_WEATHER_LOCATION = {}
-# Narrow on purpose: broad words like "now"/"there"/"here" hijacked unrelated chat.
 _WEATHER_FOLLOWUP_WORDS = ("tonight", "tomorrow", "rain", "raining", "cloudy", "sunny", "humid", "windy")
 
 
@@ -1244,8 +1229,6 @@ def build_time_context(time_data):
 # Web Search
 # ==========================
 
-# Removed noisy words ("today", "current", "currently", "live", "temperature")
-# that fired a web search on ordinary questions.
 _SEARCH_KEYWORDS = (
     "weather", "forecast",
     "news", "headline", "breaking",
@@ -1311,8 +1294,6 @@ def build_search_context(results):
 _IMAGE_NOUN = r"(?:image|picture|photo|illustration|artwork|drawing|painting|wallpaper|logo|sketch|graphic|icon|poster|avatar|thumbnail|portrait|scene)"
 _IMAGE_VERB = r"(?:generate|create|make|draw|design|paint|render|produce)"
 
-# Only explicit "<verb> ... <image noun>" requests trigger image generation.
-# (The old catch-all fallback turned "create a python script" into an image request.)
 _IMAGE_GEN_RE_EXPLICIT = re.compile(
     rf"^(?:please\s+|can you\s+|could you\s+)*{_IMAGE_VERB}\s+(?:me\s+|us\s+)?(?:an?\s+)?"
     rf"{_IMAGE_NOUN}s?\s*(?:of|for|showing|depicting|about)?\s*(.*)",
@@ -1360,7 +1341,6 @@ _IMAGE_EDIT_RE = re.compile(
 
 
 def detect_image_edit_request(message):
-    """Strict: needs an explicit edit verb + image target. Questions go to vision."""
     t = (message or "").lower().strip()
     if not t or "?" in t or any(p in t for p in _VISION_ONLY_PHRASES):
         return False
@@ -1391,7 +1371,6 @@ def detect_video_prompt(message):
     return None
 
 
-# "read this file" must NOT turn into text-to-speech — only explicit audio phrasing.
 _TTS_RE = re.compile(
     r"^(?:please\s+|can you\s+|could you\s+)*"
     r"(?:(?:say|speak)\s*[:\-\"“]|read\s+(?:out\s+loud|aloud|out)|narrate|"
@@ -1559,7 +1538,7 @@ def transcribe_audio_whisper(audio_bytes, filename="audio.wav"):
 
 
 # ==========================
-# Text-to-Speech (multi-provider)
+# Text-to-Speech
 # ==========================
 
 ORPHEUS_MODEL = "canopylabs/orpheus-v1-english"
@@ -1671,6 +1650,10 @@ def extract_and_package_files(reply_text):
     return cleaned, f"{BACKEND_BASE_URL}/download/{zip_filename}", file_label
 
 
+# NOTE: The family paragraph has been removed from the prompt on purpose.
+# The full, correct family answer lives in CANONICAL_FAMILY and reaches the
+# model through IDENTITY_FACTS (below). Family questions are ALSO intercepted
+# in the /chat handler and returned verbatim, so the model can never shorten it.
 SYSTEM_PROMPT_BASE = """
 You are IlmCoreAI.
 
@@ -1695,11 +1678,6 @@ $$
 
 For normal text, use Markdown formatting.
 
-If someone asks who is in family of Taha Bilal,
-reply exactly:
-
-"In Family of Taha Bilal there are 2 sisters Zainah Bilal and Zarmeen, He has 2 brothers Talha Bilal and Tayyab Bilal, His father name is Muhammad Bilal and mother's name is Zoya Bilal"
--Taha Bilal's cousins name are Arham Abdullah, Ahad Abdullah, Mahad Abdullah, Shafaq Qaiser, Muneeb Ur Rehman, Moiz Ur Rehman, Azaz Ur Rehman, Abdul Rehman. His Aunts Are Ufaq Qaiser, Maria Shahzad, Bushra Shahzad (Not same Husband as Maria Shahzad), Sidra Faryal
 Downloadable files:
 Whenever your answer is a file the user will want to keep, run or copy — a complete script, program, web page, config, document, README, or a project made of several files — put it in a file block instead of a normal code block. Write each file exactly like this, one block per file:
 
@@ -1888,7 +1866,6 @@ def chat():
 
     user_id = request.user["id"]
 
-    # Image picked through the FILE picker → treat as a vision attachment.
     if not image and file:
         fname = (file.get("name") or "").lower()
         fmime = (file.get("mime") or "").lower()
@@ -1902,7 +1879,6 @@ def chat():
             except Exception as e:
                 print("Image promote failed:", e)
 
-    # Normalize raw base64 into a data URL (all OpenAI-compatible APIs need it).
     if image and not image.startswith("data:"):
         try:
             head = base64.b64decode(image[:64], validate=False)
@@ -1952,12 +1928,8 @@ def chat():
         conn.close()
         if not session_row:
             return jsonify({"error": "Invalid session"}), 404
-        # Read history BEFORE saving this turn (the old code duplicated the
-        # current message into the history).
         history = get_chat_history(user_id, session_id, limit=12)
 
-    # Build the attachment text once; it is sent to the model AND stored so
-    # follow-up questions can still see the file.
     attachment_context = build_file_context(file) + build_folder_context(folder)
 
     if message:
@@ -1971,7 +1943,16 @@ def chat():
 
     save_message(user_id, session_id, "user", saved_content, attachment=attachment_context or None)
 
-    # ---- Identity hard-override (no LLM involved) ----
+    # ---- Family hard-override: ALWAYS verbatim, complete list (cousins + aunts) ----
+    # Runs before any media short-circuit so "who is taha bilal's family" never
+    # gets turned into an image/video/TTS request by the intent detectors.
+    if not image and not has_attachment:
+        canned = get_identity_override(message)
+        if canned == CANONICAL_FAMILY:
+            save_message(user_id, session_id, "assistant", canned)
+            return jsonify({"reply": canned, "session_id": session_id})
+
+    # ---- Identity hard-override (creator/owner questions) ----
     if IDENTITY_HARD_OVERRIDE and not image and not has_attachment:
         canned = get_identity_override(message)
         if canned:
@@ -2039,8 +2020,6 @@ def chat():
     injected_authoritative_data = False
     search_attempted_but_empty = False
 
-    # Time / weather / search lookups only make sense for short, plain questions —
-    # never when the user attached a file or pasted a long message.
     plain_question = not image and not has_attachment and len(message) < 200
 
     is_time_query = plain_question and detect_time_query(message)
@@ -2098,7 +2077,6 @@ def chat():
 
     summary = get_session_summary(session_id)
 
-    # ONE merged system message (several system messages confuse some providers).
     sys_parts = [build_system_prompt()]
     if summary:
         sys_parts.append(f"Conversation summary:\n{summary}")
@@ -2106,14 +2084,13 @@ def chat():
         sys_parts.append(extra_context.strip())
 
     messages = [{"role": "system", "content": "\n\n".join(sys_parts)}]
-    # Old wrong identity answers (e.g. only "Taha Bilal") in history get copied by the
-    # models, so drop assistant messages that name Taha without Zayan.
     history = [
         h for h in history
         if not (
             h["role"] == "assistant"
             and "taha bilal" in h["content"].lower()
             and "zayan" not in h["content"].lower()
+            and "zainah" not in h["content"].lower()
             and len(h["content"]) < 400
         )
     ]
@@ -2134,11 +2111,22 @@ def chat():
         })
     else:
         identity_note = ""
-        if not has_attachment and get_identity_override(message) is not None:
-            identity_note = (
-                "\n\n[System note: this question is about your identity. Answer using the IDENTITY FACTS. "
-                "Name BOTH Taha Bilal (owner and creator) and Zayan Ali (Co-Founder).]"
-            )
+        if not has_attachment:
+            canned_check = get_identity_override(message)
+            if canned_check == CANONICAL_FAMILY:
+                # Defensive: family should already be short-circuited above, but
+                # if anything slips through, embed the FULL text as a note.
+                identity_note = (
+                    "\n\n[System note: this question is about Taha Bilal's family. "
+                    "Reply with this EXACT full list, do not shorten, do not omit "
+                    "the cousins or the aunts:\n"
+                    f"{CANONICAL_FAMILY}]"
+                )
+            elif canned_check == CANONICAL_IDENTITY:
+                identity_note = (
+                    "\n\n[System note: this question is about your identity. Answer using the IDENTITY FACTS. "
+                    "Name BOTH Taha Bilal (owner and creator) and Zayan Ali (Co-Founder).]"
+                )
         messages.append({
             "role": "user",
             "content": (message or "Please review the attached file.") + attachment_context + identity_note,
@@ -2147,7 +2135,6 @@ def chat():
     if image:
         MODELS = IMAGE_MODELS
     elif search_attempted_but_empty:
-        # our own search failed → let compound try its built-in search first
         MODELS = COMPOUND_MODELS + TEXT_MODELS
     else:
         MODELS = TEXT_MODELS
@@ -2167,7 +2154,6 @@ def chat():
     used_model = None
 
     def _try_model(provider, model):
-        """Returns (reply_text, sources) or (None, [])."""
         if provider == "cloudflare":
             if not (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN):
                 return None, []
@@ -2262,8 +2248,6 @@ def chat():
     if manual_search_urls:
         reply += format_sources(manual_search_urls)
 
-    # File blocks ([FILE: ...][/FILE]) stay in the reply; the frontend renders them as
-    # copy/download cards. (No server-side zip: /tmp is not shared between Vercel instances.)
     file_url, file_label = None, None
 
     save_message(user_id, session_id, "assistant", reply)
@@ -2395,7 +2379,7 @@ def generate_video_route():
 
 
 # --------------------------
-# API keys (for Minecraft plugin, Roblox, etc.)
+# API keys
 # --------------------------
 
 def init_api_keys():
@@ -2423,7 +2407,6 @@ def _hash_key(key):
 
 
 def require_api_key(f):
-    """Reads the key from the X-API-Key header (what the Minecraft plugin sends)."""
     @wraps(f)
     def decorated(*args, **kwargs):
         key = (request.headers.get("X-API-Key") or "").strip()
@@ -2447,7 +2430,7 @@ def require_api_key(f):
 
 
 @app.post("/v1/keys")
-@require_auth  # log in normally, then send your Bearer token here
+@require_auth
 def create_api_key():
     data = request.get_json(silent=True) or {}
     name = (data.get("name") or "default").strip()[:60]
@@ -2487,12 +2470,9 @@ def revoke_api_key(key_id):
 
 
 # --------------------------
-# /v1/chat  (used by the Minecraft plugin)
-# Request : POST {"message","persona","max_chars","session_id"}  + X-API-Key header
-# Response: {"reply": "...", "session_id": "..."}
+# /v1/chat (Minecraft plugin)
 # --------------------------
 
-# Fast models first: Vercel kills slow functions and Minecraft players won't wait.
 MC_MODELS = [
     ("groq", "llama-3.3-70b-versatile"),
     ("google", "gemini-2.5-flash"),
@@ -2554,8 +2534,12 @@ def v1_chat():
 
     save_message(user_id, session_id, "user", message)
 
-    # Identity: either skip the LLM (flag on) or remind it to name both people.
+    # Family questions: ALWAYS verbatim, so cousins and aunts are never lost.
     canned = get_identity_override(message)
+    if canned == CANONICAL_FAMILY:
+        save_message(user_id, session_id, "assistant", canned)
+        return jsonify({"reply": canned, "session_id": session_id})
+
     if canned is not None and not IDENTITY_HARD_OVERRIDE:
         messages[-1]["content"] = message + (
             "\n\n[System note: answer using the IDENTITY FACTS and name BOTH "
@@ -2593,7 +2577,6 @@ def v1_chat():
     if not reply:
         return jsonify({"error": "AI is busy, try again in a few seconds.", "session_id": session_id}), 503
 
-    # plain text for Minecraft chat
     reply = re.sub(r"[*_`#>]+", "", reply).strip()
     if len(reply) > reply_cap:
         reply = reply[:reply_cap].rsplit(" ", 1)[0] + "..."
