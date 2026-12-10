@@ -149,21 +149,40 @@ def image_url(prompt):
             + f"?width={IMG_W}&height={IMG_H}&seed={image_seed(p)}&nologo=true")
 
 
+def _looks_real(im):
+    """Pollinations answers busy/queued requests with a picture of a notice ("please wait N seconds ...
+    enter.pollinations.ai"). That picture is not the 16:9 size we asked for, so reject anything that isn't."""
+    if im.width < 300 or im.height < 150:
+        return False
+    return abs((im.width / im.height) - (IMG_W / IMG_H)) < 0.12
+
+
 def fetch_image(prompt, timeout=30):
-    """Returns JPEG bytes or None. Never raises."""
+    """Returns JPEG bytes or None. Never raises. Never returns the Pollinations 'busy' notice."""
+    import time
     try:
         from PIL import Image
-        for _ in range(2):
-            r = requests.get(image_url(prompt), timeout=timeout)
-            if r.status_code == 200 and len(r.content) > 2000:
-                im = Image.open(io.BytesIO(r.content))
-                im.load()
-                im = im.convert("RGB")
-                if im.width > 1000:
-                    im = im.resize((1000, int(im.height * 1000 / im.width)))
-                out = io.BytesIO()
-                im.save(out, "JPEG", quality=82, optimize=True)
-                return out.getvalue()
+        key = os.getenv("POLLINATIONS_API_KEY")
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        for attempt in range(3):
+            if attempt:
+                time.sleep(4 * attempt)
+            r = requests.get(image_url(prompt), timeout=timeout, headers=headers)
+            if r.status_code != 200 or len(r.content) < 2000:
+                continue
+            if "image" not in (r.headers.get("content-type") or "image"):
+                continue
+            im = Image.open(io.BytesIO(r.content))
+            im.load()
+            if not _looks_real(im):
+                print("docgen: pollinations returned a busy notice, retrying")
+                continue
+            im = im.convert("RGB")
+            if im.width > 1000:
+                im = im.resize((1000, int(im.height * 1000 / im.width)))
+            out = io.BytesIO()
+            im.save(out, "JPEG", quality=82, optimize=True)
+            return out.getvalue()
     except Exception as e:
         print("docgen fetch_image failed:", repr(e))
     return None
@@ -188,11 +207,11 @@ def collect_image_prompts(spec):
     return found[:MAX_IMAGES]
 
 
-def prefetch_images(prompts, fetcher=fetch_image, budget=70):
+def prefetch_images(prompts, fetcher=fetch_image, budget=80):
     """Download all images in parallel. Anything that is not ready in `budget` seconds is skipped."""
     if not prompts:
         return {}
-    ex = ThreadPoolExecutor(max_workers=4)
+    ex = ThreadPoolExecutor(max_workers=1)  # free Pollinations allows one request at a time; more = 'busy' images
     futs = {ex.submit(fetcher, p): p for p in prompts}
     done, _ = wait(list(futs), timeout=budget)
     ex.shutdown(wait=False, cancel_futures=True)
@@ -728,7 +747,8 @@ def build_pptx(spec, images):
                 if lines:
                     text(s, 0.8, 1.9, bw, 4.9, lines, size, th["text"], bullets=bool(bullets), gap=12)
                 if data:
-                    picture(s, data, 8.5, 1.9, 4.3, 4.7)
+                    rect(s, 8.35, 1.95, 4.4, 4.6, th["light"])
+                    picture(s, data, 8.2, 1.8, 4.4, 4.6)
             footer(s, n)
 
         if layout in ("title", "section"):
