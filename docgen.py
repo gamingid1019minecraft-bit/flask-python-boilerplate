@@ -793,6 +793,22 @@ def _presenton_outline(spec):
     return "\n".join(lines)[:20000]
 
 
+# Built-in Presenton template ids, tried in order if the configured one is rejected.
+PRESENTON_TEMPLATES = ["neo-modern", "neo-general", "neo-standard", "neo-swift", "modern", "general", "standard", "swift"]
+
+
+def _presenton_template_candidates():
+    """Ids from PRESENTON_TEMPLATE (comma-separated) first, then the built-in ids, without duplicates."""
+    # PRESENTON_TEMPLATE may hold one id or several separated by commas, e.g. "modern,general,swift"
+    raw = os.environ.get("PRESENTON_TEMPLATE") or ""
+    configured = [t.strip() for t in raw.replace(";", ",").split(",") if t.strip()]
+    out = []
+    for t in configured + PRESENTON_TEMPLATES:
+        if t and t not in out:
+            out.append(t)
+    return out
+
+
 def presenton_pptx(spec, timeout=240):
     import time
     key = os.environ["PRESENTON_API_KEY"]
@@ -806,15 +822,24 @@ def presenton_pptx(spec, timeout=240):
         "tone": "professional",
         "verbosity": "standard",
         "image_type": "stock",
-        "standard_template": os.environ.get("PRESENTON_TEMPLATE", "neo-modern"),
         "include_title_slide": False,
         "include_table_of_contents": False,
         "export_as": "pptx",
     }
-    r = requests.post(f"{PRESENTON_BASE}/api/v3/presentation/generate/async", json=body, headers=h, timeout=30)
-    if r.status_code >= 400:
-        raise RuntimeError(f"start {r.status_code}: {r.text[:200]}")
-    task = r.json()
+    # Start the task; if Presenton says the template does not exist, try the next one.
+    task, last_err = None, None
+    for tpl in _presenton_template_candidates():
+        body["standard_template"] = tpl
+        r = requests.post(f"{PRESENTON_BASE}/api/v3/presentation/generate/async", json=body, headers=h, timeout=30)
+        if r.status_code < 400:
+            task = r.json()
+            print("presenton template in use:", tpl)
+            break
+        last_err = f"start {r.status_code} (template={tpl}): {r.text[:200]}"
+        if "template" not in r.text.lower():
+            break  # a different error (auth, credits...): other templates will not help
+    if task is None:
+        raise RuntimeError(last_err or "start failed")
     deadline = time.time() + timeout
     while task.get("status") not in ("completed", "error"):
         if time.time() > deadline:
