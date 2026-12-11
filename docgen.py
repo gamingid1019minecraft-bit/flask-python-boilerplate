@@ -2,13 +2,20 @@
 
 The AI never writes binary files. It writes a JSON "spec" inside a [FILE: name.pdf] block,
 and this module turns that spec into the real file. Images are optional: any "image" field
-is a short text prompt, fetched from Pollinations (free, no key) with a fixed seed so the
-chat preview (which loads the same URL in the browser) and the downloaded file match.
+is 2-3 English keywords (or a short description: filler words are dropped), turned into a real photo from
+LoremFlickr (free, no key) with a fixed ?lock= so the chat preview (which loads the same URL in the browser) and the
+downloaded file match.
+
+Slides (.pptx) are built by US first, with photos from LoremFlickr (https://loremflickr.com, free, no key).
+"image" on a slide is 2-3 English Flickr keywords like "solar,panels,energy" (a long description also works: the
+filler words are dropped). If Presenton is configured it is the FALLBACK, used only when our own build fails or
+too few pictures could be downloaded.
 
 Spec shapes (the AI is told these in the system prompt):
 
-  pptx: {"title","subtitle","theme","slides":[{"title","bullets":[..],"image":"prompt","notes",
-          "layout":"title|section|content|image|table","table":{"columns":[..],"rows":[[..]]}}]}
+  pptx: {"title","subtitle","theme","slides":[{"title","bullets":[..],"image":"keywords","notes",
+          "layout":"title|section|content|image|gallery|table","table":{"columns":[..],"rows":[[..]]}}]}
+        gallery = 2-4 bullets, each with its own photo ("images":["kw","kw"] optional); "image": false = no picture
   docx / pdf: {"title","subtitle","theme","blocks":[{"h1":".."},{"h2":".."},{"p":".."},
           {"bullets":[..]},{"numbered":[..]},{"table":{"columns":[..],"rows":[[..]]}},
           {"image":"prompt","caption":".."},{"quote":".."},{"pagebreak":true}]}
@@ -19,6 +26,7 @@ import io
 import json
 import os
 import re
+import threading
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, wait
 
@@ -44,6 +52,10 @@ THEMES = {
     "forest":   {"primary": "2D6A4F", "accent": "52B788", "light": "EAF6EF", "dark": "1B4332", "text": "1E2B24"},
     "midnight": {"primary": "5B4BDB", "accent": "8E7DFF", "light": "EFEDFF", "dark": "15112B", "text": "1E1B33"},
     "slate":    {"primary": "334155", "accent": "0EA5E9", "light": "F1F5F9", "dark": "0F172A", "text": "1E293B"},
+    "royal":    {"primary": "1E3A8A", "accent": "F5B301", "light": "EEF2FF", "dark": "0B1437", "text": "1B2240"},
+    "rose":     {"primary": "BE185D", "accent": "FB7185", "light": "FFF1F5", "dark": "3B0A24", "text": "2D1B24"},
+    "emerald":  {"primary": "047857", "accent": "FBBF24", "light": "ECFDF5", "dark": "053B2E", "text": "17302A"},
+    "graphite": {"primary": "27272A", "accent": "F97316", "light": "F4F4F5", "dark": "111113", "text": "232326"},
 }
 
 
@@ -144,48 +156,17 @@ def image_seed(prompt):
 
 
 def image_url(prompt):
+    """The LoremFlickr URL for a Word/PDF/Excel picture. The browser preview builds the identical URL."""
     p = prompt.strip()[:300]
-    return ("https://image.pollinations.ai/prompt/" + urllib.parse.quote(p, safe="")
-            + f"?width={IMG_W}&height={IMG_H}&seed={image_seed(p)}&nologo=true")
-
-
-def _looks_real(im):
-    """Pollinations answers busy/queued requests with a picture of a notice ("please wait N seconds ...
-    enter.pollinations.ai"). That picture is not the 16:9 size we asked for, so reject anything that isn't."""
-    if im.width < 300 or im.height < 150:
-        return False
-    return abs((im.width / im.height) - (IMG_W / IMG_H)) < 0.12
+    return lorem_url(image_keywords(p), image_seed(p) % 90000 + 1, require_all=True, w=IMG_W, h=IMG_H)
 
 
 def fetch_image(prompt, timeout=30):
-    """Returns JPEG bytes or None. Never raises. Never returns the Pollinations 'busy' notice."""
-    import time
-    try:
-        from PIL import Image
-        key = os.getenv("POLLINATIONS_API_KEY")
-        headers = {"Authorization": f"Bearer {key}"} if key else {}
-        for attempt in range(3):
-            if attempt:
-                time.sleep(4 * attempt)
-            r = requests.get(image_url(prompt), timeout=timeout, headers=headers)
-            if r.status_code != 200 or len(r.content) < 2000:
-                continue
-            if "image" not in (r.headers.get("content-type") or "image"):
-                continue
-            im = Image.open(io.BytesIO(r.content))
-            im.load()
-            if not _looks_real(im):
-                print("docgen: pollinations returned a busy notice, retrying")
-                continue
-            im = im.convert("RGB")
-            if im.width > 1000:
-                im = im.resize((1000, int(im.height * 1000 / im.width)))
-            out = io.BytesIO()
-            im.save(out, "JPEG", quality=82, optimize=True)
-            return out.getvalue()
-    except Exception as e:
-        print("docgen fetch_image failed:", repr(e))
-    return None
+    """Word / PDF / Excel picture: JPEG bytes from LoremFlickr, or None. Never raises."""
+    p = (prompt or "").strip()[:300]
+    if not p:
+        return None
+    return fetch_lorem(image_keywords(p), image_seed(p) % 90000 + 1)
 
 
 def collect_image_prompts(spec):
@@ -211,7 +192,7 @@ def prefetch_images(prompts, fetcher=fetch_image, budget=80):
     """Download all images in parallel. Anything that is not ready in `budget` seconds is skipped."""
     if not prompts:
         return {}
-    ex = ThreadPoolExecutor(max_workers=1)  # free Pollinations allows one request at a time; more = 'busy' images
+    ex = ThreadPoolExecutor(max_workers=IMAGE_WORKERS)
     futs = {ex.submit(fetcher, p): p for p in prompts}
     done, _ = wait(list(futs), timeout=budget)
     ex.shutdown(wait=False, cancel_futures=True)
@@ -603,36 +584,266 @@ def build_xlsx(spec, images):
 
 
 # --------------------------------------------------------------------------------------
-# PowerPoint (python-pptx)
+# PowerPoint (python-pptx) - our own designed slides with LoremFlickr photos.
+# This is the FIRST choice for .pptx. Presenton is only used if this fails (see build_document).
 # --------------------------------------------------------------------------------------
 
-def build_pptx(spec, images):
+LOREM_BASE = "https://loremflickr.com"
+SLIDE_IMG_W, SLIDE_IMG_H = 1280, 720
+MAX_SLIDE_IMAGES = 40       # roughly one picture per slide, 3-4 on gallery slides
+IMAGE_WORKERS = 8           # LoremFlickr answers parallel requests fine
+IMAGE_BUDGET = 55           # seconds to wait for all pictures; late ones are skipped
+MIN_IMAGE_SHARE = 0.6       # below this share of pictures the deck is "weak" and Presenton gets a go
+
+# Words that make poor Flickr tags (style words, filler, generic slide words).
+_KW_STOP = frozenset("""
+a an the of in on at to for with and or by from into over under near about as is are was were be been being this that
+these those it its their your our his her you we they them i me my not no yes more most very much many some any each all
+using use used key main new top best good great important introduction intro overview conclusion summary agenda slide
+slides title thank thanks questions
+flat vector illustration illustrations photo photos photograph photography picture pictures image images pic realistic
+cartoon icon icons style styled modern beautiful nice high quality detailed close closeup up view views showing shows
+show showcasing showcase concept conceptual abstract background backgrounds minimal minimalist digital art render
+rendered stock professional
+""".split())
+
+_LAYOUTS = ("title", "section", "content", "image", "gallery", "table")
+
+
+def _ascii_words(text):
+    return re.findall(r"[a-z][a-z'-]{2,}", _strip_md(_s(text)).lower())
+
+
+def image_keywords(raw, *fallbacks, limit=3):
+    """Turns what the AI wrote into 1-3 plain English Flickr tags.
+
+    - "solar,panels,energy" or ["solar","panels"]  -> used as given (the AI already picked tags)
+    - "flat vector illustration of solar panels on a hill" -> style/filler words dropped -> solar,panels,hill
+    - nothing usable (e.g. Urdu text) -> tries the fallbacks (slide title, deck title), then "landscape".
+    """
+    def clean(w):
+        return w.strip("-'")
+
+    def from_description(text):
+        out = []
+        for w in _ascii_words(text):
+            w = clean(w)
+            if w and w not in _KW_STOP and w not in out:
+                out.append(w)
+        return out[:limit]
+
+    if isinstance(raw, (list, tuple)):
+        raw = ",".join(_s(x) for x in raw)
+    raw = _s(raw).strip()
+    if raw:
+        if "," in raw and len(raw) <= 70:
+            out = []
+            for w in _ascii_words(raw.replace(",", " ")):
+                w = clean(w)
+                if w and w not in out:
+                    out.append(w)
+            if out:
+                return out[:limit]
+        out = from_description(raw)
+        if out:
+            return out
+    for fb in fallbacks:
+        out = from_description(fb)
+        if out:
+            return out
+    return ["landscape"]
+
+
+def _lock_for(kws, n, slot):
+    # Same deck -> same pictures every time (LoremFlickr's ?lock= pins one photo for a tag set).
+    return image_seed(f"{','.join(kws)}|{n}|{slot}") % 90000 + 1
+
+
+def _split_heading(text):
+    """'Fast charging: full in 20 minutes' -> ('Fast charging', 'full in 20 minutes')"""
+    t = _strip_md(_s(text)).strip()
+    for sep in (": ", " — ", " – ", " - "):
+        if sep in t:
+            a, b = t.split(sep, 1)
+            if 0 < len(a) <= 40 and b.strip():
+                return a.strip(), b.strip()
+    return "", t
+
+
+def _deck_theme(spec):
+    name = _s((spec or {}).get("theme")).lower()
+    if name in THEMES:
+        return THEMES[name]
+    # No (or unknown) theme: pick one from the title so different decks look different but the same deck is stable.
+    names = sorted(THEMES)
+    return THEMES[names[image_seed(_s((spec or {}).get("title")) or "deck") % len(names)]]
+
+
+def plan_deck(spec):
+    """Decides layout + pictures for every slide. Deterministic: build and prefetch use the same plan.
+
+    Returns a list of {"sd", "layout", "side", "slots": [{"key","kws","lock"}], "items": [...]}.
+    Pictures are added to nearly every slide on purpose (the deck should be easy to understand at a glance);
+    the AI can switch a slide's picture off with "image": false.
+    """
+    deck_title = _s(spec.get("title"))
+    slides = [s for s in (spec.get("slides") or []) if isinstance(s, dict)][:MAX_SLIDES]
+    if not slides:
+        slides = [{"title": deck_title or "Presentation"}]
+    plans, budget, content_n = [], MAX_SLIDE_IMAGES, 0
+    for n, sd in enumerate(slides, 1):
+        bullets = _items(sd.get("bullets") or sd.get("points") or [])
+        layout = _s(sd.get("layout")).lower()
+        if layout not in _LAYOUTS:
+            layout = ""
+        if not layout:
+            layout = ("title" if n == 1 and not bullets else "section" if sd.get("section")
+                      else "table" if sd.get("table") else "content")
+        if layout == "content" and sd.get("table"):
+            layout = "table"
+        raw_img = sd.get("image") if "image" in sd else sd.get("keywords")
+        no_pic = raw_img is False
+        title = _s(sd.get("title"))
+        kws = image_keywords(None if no_pic else raw_img, title, deck_title)
+        items = []
+        if layout == "gallery":
+            items = bullets[:4]
+            if len(items) < 2:
+                layout = "content"
+        slots, side = [], "right"
+        if layout == "content":
+            side = "right" if content_n % 2 == 0 else "left"
+            content_n += 1
+        if not no_pic and layout in ("title", "section", "content", "image"):
+            slots = [{"kws": kws, "lock": _lock_for(kws, n, 0)}]
+        elif layout == "gallery":
+            extra = sd.get("images") if isinstance(sd.get("images"), list) else []
+            for i, b in enumerate(items):
+                ikw = image_keywords(extra[i] if i < len(extra) else None, _split_heading(b)[0], _split_heading(b)[1])
+                if ikw == ["landscape"]:
+                    ikw = kws
+                slots.append({"kws": ikw, "lock": _lock_for(ikw, n, i)})
+        if len(slots) > budget:
+            slots = slots[:max(0, budget)]
+        budget -= len(slots)
+        for sl in slots:
+            sl["key"] = f"{','.join(sl['kws'])}|{sl['lock']}"
+        plans.append({"sd": sd, "layout": layout, "side": side, "slots": slots, "items": items, "n": n})
+    return plans
+
+
+def lorem_url(kws, lock, require_all=False, w=SLIDE_IMG_W, h=SLIDE_IMG_H):
+    tags = urllib.parse.quote(",".join(kws), safe=",")
+    return f"{LOREM_BASE}/{w}/{h}/{tags}" + ("/all" if require_all and len(kws) > 1 else "") + f"?lock={lock}"
+
+
+def fetch_lorem(kws, lock, seen=None, timeout=(5, 18)):
+    """One LoremFlickr photo as JPEG bytes, or None. Never raises.
+    Tries the tags together first, then fewer tags, so a rare tag still gives a related picture."""
+    import hashlib
+    try:
+        from PIL import Image
+    except Exception:
+        return None
+    attempts = []
+    if len(kws) > 1:
+        attempts.append((kws, True))
+        attempts.append((kws[:2], False))
+    attempts.append((kws[:1], False))
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; IlmCoreAI-docgen/1.0)"}
+    for tags, need_all in attempts:
+        for dup in range(3):  # a repeated photo gets another lock
+            try:
+                r = requests.get(lorem_url(tags, lock + dup * 977, need_all), timeout=timeout, headers=headers)
+                if r.status_code != 200 or len(r.content) < 3000:
+                    break
+                if "image" not in (r.headers.get("content-type") or "image"):
+                    break
+                im = Image.open(io.BytesIO(r.content))
+                im.load()
+                if im.width < 300 or im.height < 150:
+                    break
+                im = im.convert("RGB")
+                if im.width > SLIDE_IMG_W:
+                    im = im.resize((SLIDE_IMG_W, int(im.height * SLIDE_IMG_W / im.width)))
+                out = io.BytesIO()
+                im.save(out, "JPEG", quality=80, optimize=True)
+                data = out.getvalue()
+                if seen is not None:
+                    digest = hashlib.md5(data).hexdigest()
+                    with _SEEN_LOCK:
+                        if digest in seen:
+                            continue
+                        seen.add(digest)
+                return data
+            except Exception as e:
+                print("docgen loremflickr failed:", repr(e)[:120])
+                break
+    return None
+
+
+_SEEN_LOCK = threading.Lock()
+
+
+def prefetch_slide_images(plans, fetcher=fetch_lorem, budget=IMAGE_BUDGET):
+    """Downloads every planned picture in parallel. Returns {slot key: jpeg bytes}. Late ones are skipped."""
+    slots, seen_keys = [], set()
+    for pl in plans:
+        for sl in pl["slots"]:
+            if sl["key"] not in seen_keys:
+                seen_keys.add(sl["key"])
+                slots.append(sl)
+    if not slots:
+        return {}
+    seen = set()
+    ex = ThreadPoolExecutor(max_workers=IMAGE_WORKERS)
+    futs = {ex.submit(fetcher, sl["kws"], sl["lock"], seen): sl["key"] for sl in slots}
+    done, _ = wait(list(futs), timeout=budget)
+    ex.shutdown(wait=False, cancel_futures=True)
+    out = {}
+    for f in done:
+        try:
+            data = f.result()
+        except Exception:
+            data = None
+        if data:
+            out[futs[f]] = data
+    return out
+
+
+def build_pptx(spec, images, plans=None):
     from pptx import Presentation
     from pptx.dml.color import RGBColor
     from pptx.enum.shapes import MSO_SHAPE
     from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
     from pptx.oxml.ns import qn
-    from pptx.util import Emu, Inches, Pt
+    from pptx.util import Inches, Pt
 
-    th = _theme(spec)
+    th = _deck_theme(spec)
     rgb = lambda h: RGBColor.from_string(h)  # noqa: E731
     prs = Presentation()
     prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
     W, H = 13.333, 7.5
     blank = prs.slide_layouts[6]
     deck_title = _s(spec.get("title"))
+    images = images or {}
 
-    def rect(slide, x, y, w, h, color, alpha=None):
-        shp = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(x), Inches(y), Inches(w), Inches(h))
+    def shape(slide, kind, x, y, w, h, color, alpha=None):
+        shp = slide.shapes.add_shape(kind, Inches(x), Inches(y), Inches(w), Inches(h))
         shp.fill.solid()
         shp.fill.fore_color.rgb = rgb(color)
         shp.line.fill.background()
         shp.shadow.inherit = False
         if alpha is not None:
             clr = shp.fill._xPr.find(qn("a:solidFill")).find(qn("a:srgbClr"))
-            a = clr.makeelement(qn("a:alpha"), {"val": str(int(alpha * 100000))})
-            clr.append(a)
+            clr.append(clr.makeelement(qn("a:alpha"), {"val": str(int(alpha * 100000))}))
         return shp
+
+    def rect(slide, x, y, w, h, color, alpha=None):
+        return shape(slide, MSO_SHAPE.RECTANGLE, x, y, w, h, color, alpha)
+
+    def oval(slide, x, y, w, h, color, alpha=None):
+        return shape(slide, MSO_SHAPE.OVAL, x, y, w, h, color, alpha)
 
     def text(slide, x, y, w, h, lines, size, color, bold=False, align=None, anchor=MSO_ANCHOR.TOP, bullets=False, gap=10):
         tb = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
@@ -667,7 +878,12 @@ def build_pptx(spec, images):
         return tb
 
     def picture(slide, data, x, y, w, h):
-        slide.shapes.add_picture(io.BytesIO(_cover(data, w, h)), Inches(x), Inches(y), Inches(w), Inches(h))
+        slide.shapes.add_picture(io.BytesIO(_cover(data, w, h, dpi=90 if w > 10 else 110)),
+                                 Inches(x), Inches(y), Inches(w), Inches(h))
+
+    def framed_picture(slide, data, x, y, w, h):
+        rect(slide, x + 0.16, y + 0.16, w, h, th["accent"])   # offset colour block behind the photo
+        picture(slide, data, x, y, w, h)
 
     def footer(slide, n, dark=False):
         c = "A9B4C7" if dark else "94A3B8"
@@ -675,7 +891,7 @@ def build_pptx(spec, images):
             text(slide, 0.6, 7.0, 8, 0.35, deck_title, 10, c)
         text(slide, W - 1.6, 7.0, 1.0, 0.35, str(n), 10, c, align=PP_ALIGN.RIGHT)
 
-    def fit_size(lines, base_big=28):
+    def fit_size(lines, base_big=26):
         total = sum(len(_s(l)) for l in lines)
         if len(lines) <= 4 and total < 260:
             return base_big
@@ -683,72 +899,117 @@ def build_pptx(spec, images):
             return 22
         return 18 if len(lines) <= 9 else 15
 
-    slides = [s for s in (spec.get("slides") or []) if isinstance(s, dict)][:MAX_SLIDES]
-    if not slides:
-        slides = [{"title": deck_title or "Presentation"}]
+    def content_header(s, title):
+        rect(s, 0, 0, W, H, "FFFFFF")
+        rect(s, 0, 0, 0.25, H, th["primary"])
+        text(s, 0.75, 0.45, 11.8, 1.0, title, 34 if len(title) < 50 else 28, th["primary"], bold=True, anchor=MSO_ANCHOR.MIDDLE)
+        rect(s, 0.8, 1.5, 1.2, 0.06, th["accent"])
 
-    for n, sd in enumerate(slides, 1):
+    plans = plans or plan_deck(spec)
+    sec_n = 0
+    for pl in plans:
+        sd, layout, n = pl["sd"], pl["layout"], pl["n"]
         s = prs.slides.add_slide(blank)
         title = _s(sd.get("title"))
         bullets = _items(sd.get("bullets") or sd.get("points") or [])
-        data = _img(images, sd.get("image"))
-        layout = _s(sd.get("layout")).lower() or ("title" if n == 1 and not bullets else "section" if sd.get("section") else
-                                                  "table" if sd.get("table") else "content")
+        pics = [images.get(sl["key"]) for sl in pl["slots"]]
+        data = pics[0] if pics else None
 
         if layout == "title":
-            rect(s, 0, 0, W, H, th["dark"])
-            rect(s, 0.8, 2.6, 1.2, 0.09, th["accent"])
-            tw = 6.4 if data else 11.5
-            text(s, 0.75, 2.8, tw, 2.0, title or deck_title, 46 if len(title) < 40 else 36, "FFFFFF", bold=True, anchor=MSO_ANCHOR.TOP)
+            if data:
+                picture(s, data, 0, 0, W, H)
+                rect(s, 0, 0, W, H, th["dark"], alpha=0.72)
+            else:
+                rect(s, 0, 0, W, H, th["dark"])
+                oval(s, 8.4, -1.6, 7.2, 7.2, th["primary"], alpha=0.55)
+                oval(s, 10.2, 3.6, 5.4, 5.4, th["accent"], alpha=0.25)
+            rect(s, 0.8, 2.45, 1.4, 0.1, th["accent"])
+            t = title or deck_title
+            text(s, 0.75, 2.7, 10.8, 2.2, t, 50 if len(t) < 36 else 40 if len(t) < 70 else 32, "FFFFFF", bold=True)
             sub = _s(sd.get("subtitle") or spec.get("subtitle") or (bullets[0] if bullets else ""))
             if sub:
-                text(s, 0.75, 5.0, tw, 1.2, sub, 20, th["accent"])
-            if data:
-                picture(s, data, 7.6, 0, 5.733, 7.5)
+                text(s, 0.75, 5.0, 10.8, 1.2, sub, 22, th["accent"])
         elif layout == "section":
-            rect(s, 0, 0, W, H, th["primary"])
-            rect(s, 0.8, 3.0, 1.0, 0.08, "FFFFFF")
-            text(s, 0.75, 3.2, 11.5, 1.6, title, 42, "FFFFFF", bold=True)
+            sec_n += 1
+            if data:
+                picture(s, data, 0, 0, W, H)
+                rect(s, 0, 0, W, H, th["primary"], alpha=0.85)
+            else:
+                rect(s, 0, 0, W, H, th["primary"])
+                oval(s, 9.6, 2.2, 6.0, 6.0, th["accent"], alpha=0.22)
+            text(s, 0.75, 2.1, 3, 1.0, f"{sec_n:02d}", 54, th["accent"], bold=True)
+            rect(s, 0.8, 3.2, 1.0, 0.08, "FFFFFF")
+            text(s, 0.75, 3.4, 11.5, 1.6, title, 42, "FFFFFF", bold=True)
             if bullets:
-                text(s, 0.75, 4.8, 11.5, 1.0, bullets[0], 20, "E2E8F0")
+                text(s, 0.75, 5.0, 11.5, 1.0, bullets[0], 20, "E2E8F0")
         elif layout == "image" and data:
             picture(s, data, 0, 0, W, H)
-            rect(s, 0, 5.9, W, 1.6, "000000", alpha=0.55)
-            text(s, 0.7, 6.1, 11.9, 1.2, title or _s(sd.get("caption")), 32, "FFFFFF", bold=True, anchor=MSO_ANCHOR.MIDDLE)
-        else:
-            rect(s, 0, 0, W, H, "FFFFFF")
-            rect(s, 0, 0, 0.25, H, th["primary"])
-            text(s, 0.75, 0.45, 11.8, 1.0, title, 34 if len(title) < 50 else 28, th["primary"], bold=True, anchor=MSO_ANCHOR.MIDDLE)
-            rect(s, 0.8, 1.5, 1.2, 0.06, th["accent"])
-            if layout == "table" or sd.get("table"):
-                cols, rows = _table_of({"v": sd.get("table"), "raw": sd})
-                ncols = max(len(cols), max((len(r) for r in rows), default=0))
-                if ncols:
-                    nrows = len(rows) + (1 if cols else 0)
-                    gs = s.shapes.add_table(nrows, ncols, Inches(0.8), Inches(1.9), Inches(11.7), Inches(min(4.8, 0.5 * nrows)))
-                    tbl = gs.table
-                    allrows = ([cols] if cols else []) + rows
-                    for ri, r in enumerate(allrows):
-                        for ci in range(ncols):
-                            cell = tbl.cell(ri, ci)
-                            cell.text = _s(r[ci]) if ci < len(r) else ""
-                            hdr = cols and ri == 0
-                            cell.fill.solid()
-                            cell.fill.fore_color.rgb = rgb(th["primary"] if hdr else (th["light"] if ri % 2 == 0 else "FFFFFF"))
-                            for par in cell.text_frame.paragraphs:
-                                for run in par.runs:
-                                    run.font.size = Pt(16 if nrows < 8 else 12)
-                                    run.font.bold = bool(hdr)
-                                    run.font.color.rgb = rgb("FFFFFF" if hdr else th["text"])
+            rect(s, 0, 5.7, W, 1.8, th["dark"], alpha=0.68)
+            rect(s, 0.8, 5.9, 1.0, 0.07, th["accent"])
+            text(s, 0.7, 6.05, 11.9, 1.2, title or _s(sd.get("caption")), 32, "FFFFFF", bold=True, anchor=MSO_ANCHOR.MIDDLE)
+        elif layout == "image":  # picture did not download: plain headline slide
+            rect(s, 0, 0, W, H, th["dark"])
+            rect(s, 0.8, 3.0, 1.0, 0.08, th["accent"])
+            text(s, 0.75, 3.2, 11.5, 1.8, title or _s(sd.get("caption")), 40, "FFFFFF", bold=True)
+        elif layout == "gallery":
+            content_header(s, title)
+            cols = len(pl["items"])
+            gap = 0.35
+            cw = (11.7 - gap * (cols - 1)) / cols
+            ph = min(2.8, cw * 0.68)
+            for i, item in enumerate(pl["items"]):
+                x = 0.8 + i * (cw + gap)
+                if i < len(pics) and pics[i]:
+                    picture(s, pics[i], x, 1.9, cw, ph)
+                else:
+                    rect(s, x, 1.9, cw, ph, th["light"])
+                    text(s, x, 1.9, cw, ph, str(i + 1), 54, th["accent"], bold=True, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
+                rect(s, x, 1.9 + ph, cw, 0.07, th["accent"])
+                head, body = _split_heading(item)
+                y = 1.9 + ph + 0.2
+                if head:
+                    text(s, x, y, cw, 0.6, head, 20, th["primary"], bold=True)
+                    y += 0.6
+                text(s, x, y, cw, max(0.8, 6.8 - y), body, 16 if cols > 3 else 17, th["text"])
+            footer(s, n)
+        elif layout == "table":
+            content_header(s, title)
+            cols_, rows = _table_of({"v": sd.get("table"), "raw": sd})
+            ncols = max(len(cols_), max((len(r) for r in rows), default=0))
+            if ncols:
+                nrows = len(rows) + (1 if cols_ else 0)
+                gs = s.shapes.add_table(nrows, ncols, Inches(0.8), Inches(1.9), Inches(11.7), Inches(min(4.8, 0.5 * nrows)))
+                tbl = gs.table
+                allrows = ([cols_] if cols_ else []) + rows
+                for ri, r in enumerate(allrows):
+                    for ci in range(ncols):
+                        cell = tbl.cell(ri, ci)
+                        cell.text = _s(r[ci]) if ci < len(r) else ""
+                        hdr = cols_ and ri == 0
+                        cell.fill.solid()
+                        cell.fill.fore_color.rgb = rgb(th["primary"] if hdr else (th["light"] if ri % 2 == 0 else "FFFFFF"))
+                        for par in cell.text_frame.paragraphs:
+                            for run in par.runs:
+                                run.font.size = Pt(16 if nrows < 8 else 12)
+                                run.font.bold = bool(hdr)
+                                run.font.color.rgb = rgb("FFFFFF" if hdr else th["text"])
+            footer(s, n)
+        else:  # content: text on one side, photo on the other (sides alternate slide by slide)
+            content_header(s, title)
+            lines = bullets or ([_s(sd.get("text"))] if sd.get("text") else [])
+            size = fit_size(lines)
+            if data:
+                pic_w, pic_h, pic_y = 4.6, 4.7, 1.85
+                if pl["side"] == "right":
+                    px, tx = 8.0, 0.8
+                else:
+                    px, tx = 0.85, 5.95
+                tw = 6.75
+                framed_picture(s, data, px, pic_y, pic_w, pic_h)
             else:
-                lines = bullets or ([_s(sd.get("text"))] if sd.get("text") else [])
-                size = fit_size(lines)
-                bw = 7.3 if data else 11.7
-                if lines:
-                    text(s, 0.8, 1.9, bw, 4.9, lines, size, th["text"], bullets=bool(bullets), gap=12)
-                if data:
-                    rect(s, 8.35, 1.95, 4.4, 4.6, th["light"])
-                    picture(s, data, 8.2, 1.8, 4.4, 4.6)
+                tx, tw = 0.8, 11.7
+            if lines:
+                text(s, tx, 1.9, tw, 4.9, lines, size, th["text"], bullets=bool(bullets), gap=12)
             footer(s, n)
 
         if layout in ("title", "section"):
@@ -764,7 +1025,8 @@ def build_pptx(spec, images):
 
 
 # --------------------------------------------------------------------------------------
-# Presenton (designed slides with real stock photos). Used for .pptx when PRESENTON_API_KEY is set.
+# Presenton (designed slides with real stock photos). FALLBACK for .pptx: used only when our own build
+# (build_pptx + LoremFlickr) fails or most pictures could not be downloaded, and PRESENTON_API_KEY is set.
 # --------------------------------------------------------------------------------------
 
 PRESENTON_BASE = "https://api.presenton.ai"
@@ -899,19 +1161,41 @@ def presenton_pdf(presentation_id, timeout=150):
 _BUILDERS = {"pdf": build_pdf, "docx": build_docx, "xlsx": build_xlsx, "pptx": build_pptx}
 
 
+def _build_pptx_smart(spec, meta=None):
+    """Our own deck (LoremFlickr photos) first. Presenton only if ours fails or most pictures are missing."""
+    plans = plan_deck(spec)
+    wanted = {sl["key"] for pl in plans for sl in pl["slots"]}
+    own, own_err, got = None, None, 0
+    try:
+        imgs = prefetch_slide_images(plans)
+        got = len([k for k in wanted if k in imgs])
+        own = build_pptx(spec, imgs, plans)
+    except Exception as exc:
+        own_err = exc
+        print("own pptx build failed:", repr(exc)[:300])
+    enough = not wanted or got >= max(1, int(len(wanted) * MIN_IMAGE_SHARE + 0.999))
+    if own and enough:
+        return own
+    if os.environ.get("PRESENTON_API_KEY"):
+        try:
+            print(f"falling back to presenton (own pictures {got}/{len(wanted)})")
+            return presenton_pptx(spec, timeout=170, meta=meta)
+        except Exception as exc:
+            print("presenton fallback failed:", repr(exc)[:300])
+    if own:  # Presenton is off or failed: a deck with fewer pictures still beats an error
+        if meta is not None:
+            meta["cache"] = False  # do not save a half-picture deck forever; the next try can get all photos
+        return own
+    raise PresentonError(str(own_err or "could not build the presentation")[:300])
+
+
 def build_document(ext, spec, images=None, fetcher=fetch_image, meta=None):
     """Returns (bytes, mimetype). `images` can be passed in (tests); otherwise they are downloaded."""
     ext = (ext or "").lower().lstrip(".")
     if ext not in _BUILDERS:
         raise ValueError(f"Unsupported document type: {ext}")
-    if ext == "pptx" and images is None and os.environ.get("PRESENTON_API_KEY"):
-        # No built-in fallback: the deck always comes from Presenton, so what the user previews
-        # and downloads is the same file. If Presenton fails the caller gets a PresentonError.
-        try:
-            return presenton_pptx(spec, meta=meta), MIME["pptx"]
-        except Exception as exc:
-            print("presenton failed:", repr(exc)[:300])
-            raise PresentonError(str(exc)[:300]) from exc
+    if ext == "pptx" and images is None:
+        return _build_pptx_smart(spec, meta=meta), MIME["pptx"]
     if images is None:
         images = prefetch_images(collect_image_prompts(spec), fetcher)
     return _BUILDERS[ext](spec, images), MIME[ext]
