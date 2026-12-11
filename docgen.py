@@ -589,10 +589,10 @@ def build_xlsx(spec, images):
 # --------------------------------------------------------------------------------------
 
 LOREM_BASE = "https://loremflickr.com"
-SLIDE_IMG_W, SLIDE_IMG_H = 1280, 720
+SLIDE_IMG_W, SLIDE_IMG_H = 1024, 576
 MAX_SLIDE_IMAGES = 40       # roughly one picture per slide, 3-4 on gallery slides
-IMAGE_WORKERS = 8           # LoremFlickr answers parallel requests fine
-IMAGE_BUDGET = 55           # seconds to wait for all pictures; late ones are skipped
+IMAGE_WORKERS = 5           # LoremFlickr answers parallel requests fine
+IMAGE_BUDGET = 75           # seconds to wait for all pictures; late ones are skipped
 MIN_IMAGE_SHARE = 0.6       # below this share of pictures the deck is "weak" and Presenton gets a go
 
 # Words that make poor Flickr tags (style words, filler, generic slide words).
@@ -690,6 +690,7 @@ def plan_deck(spec):
     slides = [s for s in (spec.get("slides") or []) if isinstance(s, dict)][:MAX_SLIDES]
     if not slides:
         slides = [{"title": deck_title or "Presentation"}]
+    deck_kws = [] if image_keywords(None, deck_title) == ["landscape"] else image_keywords(None, deck_title)
     plans, budget, content_n = [], MAX_SLIDE_IMAGES, 0
     for n, sd in enumerate(slides, 1):
         bullets = _items(sd.get("bullets") or sd.get("points") or [])
@@ -728,6 +729,7 @@ def plan_deck(spec):
         budget -= len(slots)
         for sl in slots:
             sl["key"] = f"{','.join(sl['kws'])}|{sl['lock']}"
+            sl["more"] = [w for w in deck_kws[:1] if w not in sl["kws"]]  # last-chance tag: the deck's own topic
         plans.append({"sd": sd, "layout": layout, "side": side, "slots": slots, "items": items, "n": n})
     return plans
 
@@ -737,10 +739,12 @@ def lorem_url(kws, lock, require_all=False, w=SLIDE_IMG_W, h=SLIDE_IMG_H):
     return f"{LOREM_BASE}/{w}/{h}/{tags}" + ("/all" if require_all and len(kws) > 1 else "") + f"?lock={lock}"
 
 
-def fetch_lorem(kws, lock, seen=None, timeout=(5, 18)):
+def fetch_lorem(kws, lock, seen=None, more=None, timeout=(6, 25)):
     """One LoremFlickr photo as JPEG bytes, or None. Never raises.
-    Tries the tags together first, then fewer tags, so a rare tag still gives a related picture."""
+    Tries the tags together first, then fewer tags, then `more` (the deck topic), so a rare tag still gives a
+    related picture. A timeout / server error is retried once before moving on."""
     import hashlib
+    import time
     try:
         from PIL import Image
     except Exception:
@@ -750,16 +754,30 @@ def fetch_lorem(kws, lock, seen=None, timeout=(5, 18)):
         attempts.append((kws, True))
         attempts.append((kws[:2], False))
     attempts.append((kws[:1], False))
+    if more:
+        attempts.append((list(more)[:1], False))
     headers = {"User-Agent": "Mozilla/5.0 (compatible; IlmCoreAI-docgen/1.0)"}
     for tags, need_all in attempts:
         for dup in range(3):  # a repeated photo gets another lock
+            data = None
+            for retry in range(2):
+                try:
+                    r = requests.get(lorem_url(tags, lock + dup * 977, need_all), timeout=timeout, headers=headers)
+                except Exception as e:
+                    print("docgen loremflickr failed:", repr(e)[:100])
+                    time.sleep(1.0)
+                    continue
+                if r.status_code >= 500 or r.status_code == 429:
+                    time.sleep(1.5)
+                    continue
+                data = r
+                break
+            if data is None or data.status_code != 200 or len(data.content) < 3000:
+                break
             try:
-                r = requests.get(lorem_url(tags, lock + dup * 977, need_all), timeout=timeout, headers=headers)
-                if r.status_code != 200 or len(r.content) < 3000:
+                if "image" not in (data.headers.get("content-type") or "image"):
                     break
-                if "image" not in (r.headers.get("content-type") or "image"):
-                    break
-                im = Image.open(io.BytesIO(r.content))
+                im = Image.open(io.BytesIO(data.content))
                 im.load()
                 if im.width < 300 or im.height < 150:
                     break
@@ -768,16 +786,16 @@ def fetch_lorem(kws, lock, seen=None, timeout=(5, 18)):
                     im = im.resize((SLIDE_IMG_W, int(im.height * SLIDE_IMG_W / im.width)))
                 out = io.BytesIO()
                 im.save(out, "JPEG", quality=80, optimize=True)
-                data = out.getvalue()
+                jpg = out.getvalue()
                 if seen is not None:
-                    digest = hashlib.md5(data).hexdigest()
+                    digest = hashlib.md5(jpg).hexdigest()
                     with _SEEN_LOCK:
                         if digest in seen:
                             continue
                         seen.add(digest)
-                return data
+                return jpg
             except Exception as e:
-                print("docgen loremflickr failed:", repr(e)[:120])
+                print("docgen loremflickr bad image:", repr(e)[:100])
                 break
     return None
 
@@ -797,7 +815,7 @@ def prefetch_slide_images(plans, fetcher=fetch_lorem, budget=IMAGE_BUDGET):
         return {}
     seen = set()
     ex = ThreadPoolExecutor(max_workers=IMAGE_WORKERS)
-    futs = {ex.submit(fetcher, sl["kws"], sl["lock"], seen): sl["key"] for sl in slots}
+    futs = {ex.submit(fetcher, sl["kws"], sl["lock"], seen, sl.get("more")): sl["key"] for sl in slots}
     done, _ = wait(list(futs), timeout=budget)
     ex.shutdown(wait=False, cancel_futures=True)
     out = {}
@@ -1024,6 +1042,196 @@ def build_pptx(spec, images, plans=None):
 
 
 
+def build_pptx_preview_pdf(spec, images, plans=None):
+    """A PDF of the deck (one 16:9 page per slide) drawn from the SAME plan and photo bytes as build_pptx.
+    The chat preview shows this, so what you preview is what the .pptx contains (no PowerPoint viewer needed)."""
+    from reportlab.lib import colors
+    from reportlab.lib.enums import TA_RIGHT, TA_CENTER, TA_LEFT
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfgen import canvas as rl_canvas
+    from reportlab.platypus import Paragraph, Table, TableStyle
+
+    th = _deck_theme(spec)
+    hexc = lambda h: colors.HexColor("#" + h)  # noqa: E731
+    W, H = 13.333, 7.5
+    buf = io.BytesIO()
+    c = rl_canvas.Canvas(buf, pagesize=(W * 72, H * 72))
+    c.setTitle(_s(spec.get("title")) or "Presentation")
+    rtl_font = _pdf_rtl_font()
+    deck_title = _s(spec.get("title"))
+    images = images or {}
+
+    def rect(x, y, w, h, color, alpha=1.0):
+        c.saveState()
+        c.setFillColor(hexc(color))
+        c.setFillAlpha(alpha)
+        c.rect(x * 72, (H - y - h) * 72, w * 72, h * 72, stroke=0, fill=1)
+        c.restoreState()
+
+    def oval(x, y, w, h, color, alpha=1.0):
+        c.saveState()
+        c.setFillColor(hexc(color))
+        c.setFillAlpha(alpha)
+        c.ellipse(x * 72, (H - y - h) * 72, (x + w) * 72, (H - y) * 72, stroke=0, fill=1)
+        c.restoreState()
+
+    def picture(data, x, y, w, h):
+        img = ImageReader(io.BytesIO(_cover(data, w, h, dpi=72)))
+        c.drawImage(img, x * 72, (H - y - h) * 72, w * 72, h * 72)
+
+    def text(x, y, w, h, lines, size, color, bold=False, align="left", anchor="top", bullets=False, gap=10):
+        paras = []
+        for line in (lines if isinstance(lines, list) else [lines]):
+            markup, is_rtl = _pdf_markup(_s(line), rtl_font)
+            st = ParagraphStyle(
+                "p", fontName=(rtl_font if is_rtl else ("Helvetica-Bold" if bold else "Helvetica")), fontSize=size,
+                leading=size * 1.22, textColor=hexc(color),
+                alignment=TA_RIGHT if is_rtl else {"left": TA_LEFT, "center": TA_CENTER, "right": TA_RIGHT}[align],
+                leftIndent=(0 if is_rtl or not bullets else 22), bulletIndent=0, bulletFontSize=size,
+                bulletColor=hexc(th["accent"]))
+            p = Paragraph(markup, st, bulletText=("•" if bullets and not is_rtl else None))
+            _, ph = p.wrap(w * 72, 10000)
+            paras.append((p, ph))
+        total = sum(ph for _, ph in paras) + gap * max(0, len(paras) - 1)
+        top = (H - y) * 72
+        if anchor == "middle":
+            top -= max(0, (h * 72 - total) / 2)
+        for p, ph in paras:
+            top -= ph
+            p.drawOn(c, x * 72, top)
+            top -= gap
+
+    def footer(n, dark=False):
+        col = "A9B4C7" if dark else "94A3B8"
+        if deck_title:
+            text(0.6, 7.0, 8, 0.35, deck_title, 10, col)
+        text(W - 1.6, 7.0, 1.0, 0.35, str(n), 10, col, align="right")
+
+    def fit_size(lines, base_big=26):
+        total = sum(len(_s(l)) for l in lines)
+        if len(lines) <= 4 and total < 260:
+            return base_big
+        if len(lines) <= 6 and total < 420:
+            return 22
+        return 18 if len(lines) <= 9 else 15
+
+    def content_header(title):
+        rect(0, 0, W, H, "FFFFFF")
+        rect(0, 0, 0.25, H, th["primary"])
+        text(0.75, 0.45, 11.8, 1.0, title, 34 if len(title) < 50 else 28, th["primary"], bold=True, anchor="middle")
+        rect(0.8, 1.5, 1.2, 0.06, th["accent"])
+
+    plans = plans or plan_deck(spec)
+    sec_n = 0
+    for pl in plans:
+        sd, layout, n = pl["sd"], pl["layout"], pl["n"]
+        title = _s(sd.get("title"))
+        bullets = _items(sd.get("bullets") or sd.get("points") or [])
+        pics = [images.get(sl["key"]) for sl in pl["slots"]]
+        data = pics[0] if pics else None
+
+        if layout == "title":
+            if data:
+                picture(data, 0, 0, W, H)
+                rect(0, 0, W, H, th["dark"], 0.72)
+            else:
+                rect(0, 0, W, H, th["dark"])
+                oval(8.4, -1.6, 7.2, 7.2, th["primary"], 0.55)
+                oval(10.2, 3.6, 5.4, 5.4, th["accent"], 0.25)
+            rect(0.8, 2.45, 1.4, 0.1, th["accent"])
+            t = title or deck_title
+            text(0.75, 2.7, 10.8, 2.2, t, 50 if len(t) < 36 else 40 if len(t) < 70 else 32, "FFFFFF", bold=True)
+            sub = _s(sd.get("subtitle") or spec.get("subtitle") or (bullets[0] if bullets else ""))
+            if sub:
+                text(0.75, 5.0, 10.8, 1.2, sub, 22, th["accent"])
+            footer(n, dark=True)
+        elif layout == "section":
+            sec_n += 1
+            if data:
+                picture(data, 0, 0, W, H)
+                rect(0, 0, W, H, th["primary"], 0.85)
+            else:
+                rect(0, 0, W, H, th["primary"])
+                oval(9.6, 2.2, 6.0, 6.0, th["accent"], 0.22)
+            text(0.75, 2.1, 3, 1.0, f"{sec_n:02d}", 54, th["accent"], bold=True)
+            rect(0.8, 3.2, 1.0, 0.08, "FFFFFF")
+            text(0.75, 3.4, 11.5, 1.6, title, 42, "FFFFFF", bold=True)
+            if bullets:
+                text(0.75, 5.0, 11.5, 1.0, bullets[0], 20, "E2E8F0")
+            footer(n, dark=True)
+        elif layout == "image" and data:
+            picture(data, 0, 0, W, H)
+            rect(0, 5.7, W, 1.8, th["dark"], 0.68)
+            rect(0.8, 5.9, 1.0, 0.07, th["accent"])
+            text(0.7, 6.05, 11.9, 1.2, title or _s(sd.get("caption")), 32, "FFFFFF", bold=True, anchor="middle")
+        elif layout == "image":
+            rect(0, 0, W, H, th["dark"])
+            rect(0.8, 3.0, 1.0, 0.08, th["accent"])
+            text(0.75, 3.2, 11.5, 1.8, title or _s(sd.get("caption")), 40, "FFFFFF", bold=True)
+        elif layout == "gallery":
+            content_header(title)
+            cols = len(pl["items"])
+            gap = 0.35
+            cw = (11.7 - gap * (cols - 1)) / cols
+            ph = min(2.8, cw * 0.68)
+            for i, item in enumerate(pl["items"]):
+                x = 0.8 + i * (cw + gap)
+                if i < len(pics) and pics[i]:
+                    picture(pics[i], x, 1.9, cw, ph)
+                else:
+                    rect(x, 1.9, cw, ph, th["light"])
+                    text(x, 1.9, cw, ph, str(i + 1), 54, th["accent"], bold=True, align="center", anchor="middle")
+                rect(x, 1.9 + ph, cw, 0.07, th["accent"])
+                head, body = _split_heading(item)
+                y = 1.9 + ph + 0.2
+                if head:
+                    text(x, y, cw, 0.6, head, 20, th["primary"], bold=True)
+                    y += 0.6
+                text(x, y, cw, max(0.8, 6.8 - y), body, 16 if cols > 3 else 17, th["text"])
+            footer(n)
+        elif layout == "table":
+            content_header(title)
+            cols_, rows = _table_of({"v": sd.get("table"), "raw": sd})
+            ncols = max(len(cols_), max((len(r) for r in rows), default=0))
+            if ncols:
+                allrows = ([cols_] if cols_ else []) + rows
+                nrows = len(allrows)
+                fs = 16 if nrows < 8 else 12
+                cell = ParagraphStyle("cell", fontName="Helvetica", fontSize=fs, leading=fs * 1.2, textColor=hexc(th["text"]))
+                cellh = ParagraphStyle("cellh", parent=cell, fontName="Helvetica-Bold", textColor=colors.white)
+                data_rows = [[Paragraph(_pdf_markup(_s(r[ci]) if ci < len(r) else "", rtl_font)[0],
+                                        cellh if (cols_ and ri == 0) else cell) for ci in range(ncols)]
+                             for ri, r in enumerate(allrows)]
+                tbl = Table(data_rows, colWidths=[11.7 * 72 / ncols] * ncols)
+                style = [("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]
+                for ri in range(nrows):
+                    bg = th["primary"] if (cols_ and ri == 0) else (th["light"] if ri % 2 == 0 else "FFFFFF")
+                    style.append(("BACKGROUND", (0, ri), (-1, ri), hexc(bg)))
+                tbl.setStyle(TableStyle(style))
+                tw, thh = tbl.wrap(11.7 * 72, 4.8 * 72)
+                tbl.drawOn(c, 0.8 * 72, (H - 1.9) * 72 - thh)
+            footer(n)
+        else:  # content
+            content_header(title)
+            lines = bullets or ([_s(sd.get("text"))] if sd.get("text") else [])
+            size = fit_size(lines)
+            if data:
+                pic_w, pic_h, pic_y = 4.6, 4.7, 1.85
+                px, tx = (8.0, 0.8) if pl["side"] == "right" else (0.85, 5.95)
+                tw = 6.75
+                rect(px + 0.16, pic_y + 0.16, pic_w, pic_h, th["accent"])
+                picture(data, px, pic_y, pic_w, pic_h)
+            else:
+                tx, tw = 0.8, 11.7
+            if lines:
+                text(tx, 1.9, tw, 4.9, lines, size, th["text"], bullets=bool(bullets), gap=12)
+            footer(n)
+        c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
 # --------------------------------------------------------------------------------------
 # Presenton (designed slides with real stock photos). FALLBACK for .pptx: used only when our own build
 # (build_pptx + LoremFlickr) fails or most pictures could not be downloaded, and PRESENTON_API_KEY is set.
@@ -1165,7 +1373,7 @@ def _build_pptx_smart(spec, meta=None):
     """Our own deck (LoremFlickr photos) first. Presenton only if ours fails or most pictures are missing."""
     plans = plan_deck(spec)
     wanted = {sl["key"] for pl in plans for sl in pl["slots"]}
-    own, own_err, got = None, None, 0
+    own, own_err, got, imgs = None, None, 0, {}
     try:
         imgs = prefetch_slide_images(plans)
         got = len([k for k in wanted if k in imgs])
@@ -1173,20 +1381,24 @@ def _build_pptx_smart(spec, meta=None):
     except Exception as exc:
         own_err = exc
         print("own pptx build failed:", repr(exc)[:300])
+    print(f"pptx pictures: {got}/{len(wanted)}")
     enough = not wanted or got >= max(1, int(len(wanted) * MIN_IMAGE_SHARE + 0.999))
-    if own and enough:
-        return own
-    if os.environ.get("PRESENTON_API_KEY"):
+    if not (own and enough) and os.environ.get("PRESENTON_API_KEY"):
         try:
             print(f"falling back to presenton (own pictures {got}/{len(wanted)})")
             return presenton_pptx(spec, timeout=170, meta=meta)
         except Exception as exc:
             print("presenton fallback failed:", repr(exc)[:300])
-    if own:  # Presenton is off or failed: a deck with fewer pictures still beats an error
-        if meta is not None:
-            meta["cache"] = False  # do not save a half-picture deck forever; the next try can get all photos
-        return own
-    raise PresentonError(str(own_err or "could not build the presentation")[:300])
+    if not own:
+        raise PresentonError(str(own_err or "could not build the presentation")[:300])
+    if meta is not None:
+        try:  # PDF of the very same slides + photos: this is what the in-app preview shows
+            meta["preview_pdf"] = build_pptx_preview_pdf(spec, imgs, plans)
+        except Exception as exc:
+            print("preview pdf failed:", repr(exc)[:200])
+        # Too many photos missing: it is saved so it can be previewed, but the next open tries the photos again.
+        meta["degraded"] = bool(wanted) and got < int(len(wanted) * 0.8 + 0.999)
+    return own
 
 
 def build_document(ext, spec, images=None, fetcher=fetch_image, meta=None):
