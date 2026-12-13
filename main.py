@@ -692,7 +692,6 @@ print("🤖 IlmCoreAI Started!")
 
 
 @app.route("/loremflickr-check")
-@rate_limit("lfcheck", 10, 60)
 def loremflickr_check():
     """Open this in a browser to see whether the server can get photos from LoremFlickr (status, size, 'is it the
     stock no-match picture')."""
