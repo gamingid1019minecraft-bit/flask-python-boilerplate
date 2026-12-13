@@ -610,6 +610,115 @@ rendered stock professional
 _LAYOUTS = ("title", "section", "content", "image", "gallery", "table")
 
 
+_EMOJI_BASE = "[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\u231a\u231b\u23e9-\u23f3\u23f8-\u23fa\u00a9\u00ae\u203c\u2049\u2122\u2139\u24c2\u25b6\u25c0\u3030\u303d\u3297\u3299]"
+_EMOJI_SKIN = "[\U0001F3FB-\U0001F3FF]"
+_EMOJI_CLUSTER_RE = re.compile(
+    "[\U0001F1E6-\U0001F1FF]{2}|" + _EMOJI_BASE + "[\ufe0f\u20e3]?" + _EMOJI_SKIN + "?(?:\u200d" + _EMOJI_BASE + "\ufe0f?" + _EMOJI_SKIN + "?)*")
+_PDF_MAP = {"\u2192": "->", "\u2190": "<-", "\u2194": "<->", "\u2265": ">=", "\u2264": "<=", "\u2248": "~", "\u2260": "!=",
+            "\u2212": "-", "\u2713": "", "\u2022": "\u2022"}
+
+
+def slide_text(t):
+    """Slide text with the odd 'special' hyphens replaced (the non-breaking hyphen shows as a black box in many
+    fonts and in the preview). Emojis are kept: PowerPoint draws them, and the preview draws them as pictures."""
+    t = t.replace("\u00ad", "")
+    t = re.sub("[\u2010\u2011\u2012\u2043]", "-", t).replace("\u00a0", " ")
+    t = re.sub(r"[ \t]{2,}", " ", t)
+    return t.strip()
+
+
+def _clean_deep(obj, key=""):
+    if isinstance(obj, str):
+        return obj if key in ("image", "images", "keywords", "theme", "layout") else slide_text(obj)
+    if isinstance(obj, list):
+        return [_clean_deep(x, key) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _clean_deep(v, k) for k, v in obj.items()}
+    return obj
+
+
+_EMOJI_DIR = None
+_EMOJI_CACHE = {}   # code -> path of a PNG, or None when it could not be downloaded
+_EMOJI_URLS = (
+    "https://cdn.jsdelivr.net/gh/jdecked/twemoji@15.1.0/assets/72x72/{c}.png",
+    "https://raw.githubusercontent.com/jdecked/twemoji/main/assets/72x72/{c}.png",
+)
+
+
+def _emoji_code(cluster):
+    cps = [ord(ch) for ch in cluster]
+    if 0x200D not in cps:
+        cps = [c for c in cps if c != 0xFE0F]
+    return "-".join(f"{c:x}" for c in cps)
+
+
+def _emoji_png(code):
+    """Twemoji picture for one emoji (cached on disk). None if it cannot be had: the emoji is then left out."""
+    global _EMOJI_DIR
+    import os
+    import tempfile
+    if code in _EMOJI_CACHE:
+        return _EMOJI_CACHE[code]
+    if _EMOJI_DIR is None:
+        _EMOJI_DIR = os.path.join(tempfile.gettempdir(), "ilmcore_emoji")
+        os.makedirs(_EMOJI_DIR, exist_ok=True)
+    path = os.path.join(_EMOJI_DIR, code + ".png")
+    if os.path.exists(path):
+        _EMOJI_CACHE[code] = path
+        return path
+    for tmpl in _EMOJI_URLS:
+        try:
+            r = requests.get(tmpl.format(c=code), timeout=(4, 8))
+            if r.status_code == 200 and r.content[:4] == b"\x89PNG":
+                with open(path, "wb") as f:
+                    f.write(r.content)
+                _EMOJI_CACHE[code] = path
+                return path
+        except Exception:
+            continue
+    _EMOJI_CACHE[code] = None
+    return None
+
+
+def _prefetch_emojis(obj):
+    """Downloads every emoji used in the deck at once (parallel) before the preview PDF is drawn."""
+    found = set()
+
+    def walk(o):
+        if isinstance(o, str):
+            for m in _EMOJI_CLUSTER_RE.finditer(o):
+                found.add(_emoji_code(m.group(0)))
+        elif isinstance(o, list):
+            for x in o:
+                walk(x)
+        elif isinstance(o, dict):
+            for v in o.values():
+                walk(v)
+    walk(obj)
+    todo = [c for c in found if c not in _EMOJI_CACHE]
+    if todo:
+        ex = ThreadPoolExecutor(max_workers=6)
+        wait([ex.submit(_emoji_png, c) for c in todo], timeout=12)
+        ex.shutdown(wait=False, cancel_futures=True)
+
+
+def _pdf_latin(t):
+    """The preview PDF uses a standard Latin font: keep what it can draw. Non-Latin text is left alone."""
+    for a, b in _PDF_MAP.items():
+        t = t.replace(a, b)
+    letters = [ch for ch in t if ch.isalpha()]
+    if letters and sum(1 for ch in letters if ord(ch) < 0x250) / len(letters) < 0.6:
+        return t
+    out = []
+    for ch in t:
+        try:
+            ch.encode("cp1252")
+            out.append(ch)
+        except UnicodeEncodeError:
+            pass
+    return "".join(out)
+
+
 def _ascii_words(text):
     return re.findall(r"[a-z][a-z'-]{2,}", _strip_md(_s(text)).lower())
 
@@ -686,6 +795,7 @@ def plan_deck(spec):
     Pictures are added to nearly every slide on purpose (the deck should be easy to understand at a glance);
     the AI can switch a slide's picture off with "image": false.
     """
+    spec = _clean_deep(spec)
     deck_title = _s(spec.get("title"))
     slides = [s for s in (spec.get("slides") or []) if isinstance(s, dict)][:MAX_SLIDES]
     if not slides:
@@ -739,6 +849,44 @@ def lorem_url(kws, lock, require_all=False, w=SLIDE_IMG_W, h=SLIDE_IMG_H):
     return f"{LOREM_BASE}/{w}/{h}/{tags}" + ("/all" if require_all and len(kws) > 1 else "") + f"?lock={lock}"
 
 
+_FETCH_STATS = {}
+
+
+def _note(reason):
+    with _SEEN_LOCK:
+        _FETCH_STATS[reason] = _FETCH_STATS.get(reason, 0) + 1
+
+
+_DEFAULT_IMG = {"done": False, "hash": None}
+_DEFAULT_LOCK = threading.Lock()
+_UA = {"User-Agent": "Mozilla/5.0 (compatible; IlmCoreAI-docgen/1.0)"}
+
+
+def _ahash(im):
+    """Tiny 64-bit picture fingerprint (average hash): equal for the same picture even after re-encoding."""
+    px = list(im.convert("L").resize((8, 8)).getdata())
+    avg = sum(px) / 64.0
+    return sum(1 << i for i, p in enumerate(px) if p > avg)
+
+
+def _default_image_hash():
+    """LoremFlickr answers a tag with no photos by sending its stock 'default' picture with HTTP 200 (it is
+    not an error). We ask once for a tag that cannot exist, remember that picture, and then treat any
+    answer that looks like it as 'no photo for these tags' so we move on to broader tags."""
+    with _DEFAULT_LOCK:
+        if _DEFAULT_IMG["done"]:
+            return _DEFAULT_IMG["hash"]
+        try:
+            from PIL import Image
+            r = requests.get(lorem_url(["zzqxv9nomatchtagzz"], 1), timeout=(6, 25), headers=_UA)
+            if r.status_code == 200 and len(r.content) > 3000:
+                _DEFAULT_IMG["hash"] = _ahash(Image.open(io.BytesIO(r.content)))
+                _DEFAULT_IMG["done"] = True
+        except Exception as e:
+            print("docgen default-image probe failed:", repr(e)[:100])
+        return _DEFAULT_IMG["hash"]
+
+
 def fetch_lorem(kws, lock, seen=None, more=None, timeout=(6, 25)):
     """One LoremFlickr photo as JPEG bytes, or None. Never raises.
     Tries the tags together first, then fewer tags, then `more` (the deck topic), so a rare tag still gives a
@@ -756,23 +904,27 @@ def fetch_lorem(kws, lock, seen=None, more=None, timeout=(6, 25)):
     attempts.append((kws[:1], False))
     if more:
         attempts.append((list(more)[:1], False))
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; IlmCoreAI-docgen/1.0)"}
+    headers = _UA
     for tags, need_all in attempts:
-        for dup in range(3):  # a repeated photo gets another lock
+        for dup in range(2):  # a repeated photo gets another lock
             data = None
             for retry in range(2):
                 try:
                     r = requests.get(lorem_url(tags, lock + dup * 977, need_all), timeout=timeout, headers=headers)
                 except Exception as e:
                     print("docgen loremflickr failed:", repr(e)[:100])
+                    _note("network_error:" + type(e).__name__)
                     time.sleep(1.0)
                     continue
                 if r.status_code >= 500 or r.status_code == 429:
+                    _note(f"http_{r.status_code}")
                     time.sleep(1.5)
                     continue
                 data = r
                 break
             if data is None or data.status_code != 200 or len(data.content) < 3000:
+                if data is not None:
+                    _note(f"http_{data.status_code}" if data.status_code != 200 else "tiny_response")
                 break
             try:
                 if "image" not in (data.headers.get("content-type") or "image"):
@@ -781,6 +933,10 @@ def fetch_lorem(kws, lock, seen=None, more=None, timeout=(6, 25)):
                 im.load()
                 if im.width < 300 or im.height < 150:
                     break
+                dh = _default_image_hash()
+                if dh is not None and bin(_ahash(im) ^ dh).count("1") <= 5:
+                    _note("default_picture")
+                    break  # LoremFlickr's stock "nothing found" picture: try broader tags instead
                 im = im.convert("RGB")
                 if im.width > SLIDE_IMG_W:
                     im = im.resize((SLIDE_IMG_W, int(im.height * SLIDE_IMG_W / im.width)))
@@ -791,8 +947,10 @@ def fetch_lorem(kws, lock, seen=None, more=None, timeout=(6, 25)):
                     digest = hashlib.md5(jpg).hexdigest()
                     with _SEEN_LOCK:
                         if digest in seen:
+                            _note("duplicate")
                             continue
                         seen.add(digest)
+                _note("ok")
                 return jpg
             except Exception as e:
                 print("docgen loremflickr bad image:", repr(e)[:100])
@@ -814,6 +972,8 @@ def prefetch_slide_images(plans, fetcher=fetch_lorem, budget=IMAGE_BUDGET):
     if not slots:
         return {}
     seen = set()
+    _FETCH_STATS.clear()
+    _default_image_hash()  # once, before the parallel downloads
     ex = ThreadPoolExecutor(max_workers=IMAGE_WORKERS)
     futs = {ex.submit(fetcher, sl["kws"], sl["lock"], seen, sl.get("more")): sl["key"] for sl in slots}
     done, _ = wait(list(futs), timeout=budget)
@@ -837,6 +997,7 @@ def build_pptx(spec, images, plans=None):
     from pptx.oxml.ns import qn
     from pptx.util import Inches, Pt
 
+    spec = _clean_deep(spec)
     th = _deck_theme(spec)
     rgb = lambda h: RGBColor.from_string(h)  # noqa: E731
     prs = Presentation()
@@ -1052,6 +1213,7 @@ def build_pptx_preview_pdf(spec, images, plans=None):
     from reportlab.pdfgen import canvas as rl_canvas
     from reportlab.platypus import Paragraph, Table, TableStyle
 
+    spec = _clean_deep(spec)
     th = _deck_theme(spec)
     hexc = lambda h: colors.HexColor("#" + h)  # noqa: E731
     W, H = 13.333, 7.5
@@ -1083,7 +1245,17 @@ def build_pptx_preview_pdf(spec, images, plans=None):
     def text(x, y, w, h, lines, size, color, bold=False, align="left", anchor="top", bullets=False, gap=10):
         paras = []
         for line in (lines if isinstance(lines, list) else [lines]):
-            markup, is_rtl = _pdf_markup(_s(line), rtl_font)
+            emo = []
+
+            def _tok(m):
+                emo.append(m.group(0))
+                return f"@@E{len(emo) - 1}@@"
+            raw_line = _EMOJI_CLUSTER_RE.sub(_tok, _s(line))
+            markup, is_rtl = _pdf_markup(_pdf_latin(raw_line), rtl_font)
+            for i, cl in enumerate(emo):
+                png = _emoji_png(_emoji_code(cl))
+                img = f'<img src="{png}" width="{size * 1.1:.1f}" height="{size * 1.1:.1f}" valign="{-size * 0.18:.1f}"/>' if png else ""
+                markup = markup.replace(f"@@E{i}@@", img + (" " if png else ""))
             st = ParagraphStyle(
                 "p", fontName=(rtl_font if is_rtl else ("Helvetica-Bold" if bold else "Helvetica")), fontSize=size,
                 leading=size * 1.22, textColor=hexc(color),
@@ -1123,6 +1295,7 @@ def build_pptx_preview_pdf(spec, images, plans=None):
         rect(0.8, 1.5, 1.2, 0.06, th["accent"])
 
     plans = plans or plan_deck(spec)
+    _prefetch_emojis([spec.get("title"), spec.get("subtitle"), [pl["sd"] for pl in plans]])
     sec_n = 0
     for pl in plans:
         sd, layout, n = pl["sd"], pl["layout"], pl["n"]
@@ -1200,7 +1373,7 @@ def build_pptx_preview_pdf(spec, images, plans=None):
                 fs = 16 if nrows < 8 else 12
                 cell = ParagraphStyle("cell", fontName="Helvetica", fontSize=fs, leading=fs * 1.2, textColor=hexc(th["text"]))
                 cellh = ParagraphStyle("cellh", parent=cell, fontName="Helvetica-Bold", textColor=colors.white)
-                data_rows = [[Paragraph(_pdf_markup(_s(r[ci]) if ci < len(r) else "", rtl_font)[0],
+                data_rows = [[Paragraph(_pdf_markup(_pdf_latin(_s(r[ci])) if ci < len(r) else "", rtl_font)[0],
                                         cellh if (cols_ and ri == 0) else cell) for ci in range(ncols)]
                              for ri, r in enumerate(allrows)]
                 tbl = Table(data_rows, colWidths=[11.7 * 72 / ncols] * ncols)
@@ -1381,7 +1554,7 @@ def _build_pptx_smart(spec, meta=None):
     except Exception as exc:
         own_err = exc
         print("own pptx build failed:", repr(exc)[:300])
-    print(f"pptx pictures: {got}/{len(wanted)}")
+    print(f"pptx pictures: {got}/{len(wanted)} | why not: {dict(_FETCH_STATS)}")
     enough = not wanted or got >= max(1, int(len(wanted) * MIN_IMAGE_SHARE + 0.999))
     if not (own and enough) and os.environ.get("PRESENTON_API_KEY"):
         try:
@@ -1411,3 +1584,24 @@ def build_document(ext, spec, images=None, fetcher=fetch_image, meta=None):
     if images is None:
         images = prefetch_images(collect_image_prompts(spec), fetcher)
     return _BUILDERS[ext](spec, images), MIME[ext]
+
+
+def loremflickr_selftest():
+    """What the server sees when it asks LoremFlickr for one photo (opened via /loremflickr-check)."""
+    import time
+    out = {"url": lorem_url(["dinosaur"], 5)}
+    t = time.time()
+    try:
+        from PIL import Image
+        r = requests.get(out["url"], timeout=(6, 25), headers=_UA)
+        out.update(status=r.status_code, bytes=len(r.content), content_type=r.headers.get("content-type"))
+        if r.status_code == 200 and len(r.content) > 3000:
+            im = Image.open(io.BytesIO(r.content))
+            out["size"] = f"{im.width}x{im.height}"
+            dh = _default_image_hash()
+            out["default_picture_known"] = dh is not None
+            out["is_default_picture"] = bool(dh is not None and bin(_ahash(im) ^ dh).count("1") <= 5)
+    except Exception as e:
+        out["error"] = repr(e)[:200]
+    out["seconds"] = round(time.time() - t, 1)
+    return out
