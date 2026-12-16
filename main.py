@@ -680,7 +680,7 @@ def get_client_for_provider(provider):
         "cloudflare": cloudflare_client,
     }.get(provider)
 
-
+from extra_providers import install_extra_providers; install_extra_providers(globals())
 # ==========================
 # Flask
 # ==========================
