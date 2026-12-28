@@ -57,6 +57,9 @@ OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
 TOGETHER_API_KEY = os.getenv("TOGETHER_API_KEY")
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
+# Separate OAuth credentials for the Electron desktop app. Keep the client secret on the backend only.
+ELECTRON_GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_IDD")
+ELECTRON_GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or GOOGLE_API_KEY
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID")
 CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN")
@@ -4657,6 +4660,82 @@ def google():
     result = google_login(idinfo)
     if not result:
         return jsonify({"error": "Your Google email is not verified."}), 401
+    return jsonify(result)
+
+
+@app.post("/auth/google/electron")
+@rate_limit("google_electron", 20, 60)
+def google_electron():
+    """Exchange an Electron desktop OAuth authorization code using PKCE."""
+    if not ELECTRON_GOOGLE_CLIENT_ID or not ELECTRON_GOOGLE_CLIENT_SECRET:
+        return jsonify({"error": "Electron Google OAuth is not configured."}), 503
+
+    data = _json_body()
+    code = data.get("code")
+    code_verifier = data.get("code_verifier")
+    redirect_uri = data.get("redirect_uri")
+
+    if not all(isinstance(value, str) and value for value in (code, code_verifier, redirect_uri)):
+        return jsonify({"error": "Missing OAuth parameters."}), 400
+
+    if len(code) > 4096 or not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", code_verifier):
+        return jsonify({"error": "Invalid OAuth parameters."}), 400
+
+    # Desktop OAuth must use a loopback redirect with a dynamically selected local port.
+    try:
+        parsed_redirect = urllib.parse.urlsplit(redirect_uri)
+        redirect_port = parsed_redirect.port
+        if (
+            parsed_redirect.scheme != "http"
+            or parsed_redirect.hostname not in ("127.0.0.1", "localhost", "::1")
+            or not redirect_port
+            or parsed_redirect.username
+            or parsed_redirect.password
+            or parsed_redirect.query
+            or parsed_redirect.fragment
+        ):
+            raise ValueError("Not a valid loopback redirect URI")
+    except ValueError:
+        return jsonify({"error": "Invalid loopback redirect URI."}), 400
+
+    try:
+        token_response = http_requests.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "code": code,
+                "client_id": ELECTRON_GOOGLE_CLIENT_ID,
+                "client_secret": ELECTRON_GOOGLE_CLIENT_SECRET,
+                "code_verifier": code_verifier,
+                "redirect_uri": redirect_uri,
+                "grant_type": "authorization_code",
+            },
+            headers={"Accept": "application/json"},
+            timeout=15,
+        )
+
+        if token_response.status_code != 200:
+            print("Electron Google token exchange failed:", token_response.status_code)
+            return jsonify({"error": "Google authorization-code exchange failed."}), 401
+
+        token_data = token_response.json()
+        google_id_token = token_data.get("id_token")
+        if not isinstance(google_id_token, str) or not google_id_token:
+            return jsonify({"error": "Google did not return an ID token."}), 401
+
+        # Verify signature, expiry, issuer and audience against the Electron OAuth client.
+        idinfo = id_token.verify_oauth2_token(
+            google_id_token,
+            requests.Request(),
+            ELECTRON_GOOGLE_CLIENT_ID,
+        )
+    except Exception as exc:
+        print("Electron Google authentication failed:", repr(exc))
+        return jsonify({"error": "Google authentication could not be verified."}), 401
+
+    result = google_login(idinfo)
+    if not result:
+        return jsonify({"error": "Your Google email is not verified."}), 401
+
     return jsonify(result)
 
 
