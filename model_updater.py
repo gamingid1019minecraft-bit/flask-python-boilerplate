@@ -338,3 +338,9 @@ def install_model_updater(g):
                 g[name][:] = chain
 
     g["apply_saved_models"] = apply_saved_models
+
+    @app.get("/models/catalog")
+    def model_catalog():
+        """Model ids only (no secrets); scripts/sync_models.py writes them into the code."""
+        apply_saved_models()
+        return jsonify({"models": [{"provider": p, "model_id": m, "vision": v} for p, m, v in cache["free"]]})

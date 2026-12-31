@@ -681,6 +681,15 @@ def get_client_for_provider(provider):
         "cloudflare": cloudflare_client,
     }.get(provider)
 
+# BEGIN AUTO MODELS (rewritten daily by scripts/sync_models.py, do not edit by hand)
+AUTO_TEXT_MODELS = [
+]
+AUTO_IMAGE_MODELS = [
+]
+# END AUTO MODELS
+TEXT_MODELS += [m for m in AUTO_TEXT_MODELS if m not in TEXT_MODELS]
+IMAGE_MODELS += [m for m in AUTO_IMAGE_MODELS if m not in IMAGE_MODELS]
+
 from extra_providers import install_extra_providers; install_extra_providers(globals())
 # ==========================
 # Flask

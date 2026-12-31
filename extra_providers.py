@@ -61,6 +61,13 @@ NVIDIA_VISION = ["google/gemma-4-31b-it", "z-ai/glm-5.3-flash"]
 MISTRAL_TEXT = ["mistral-large-latest", "mistral-medium-latest", "mistral-small-latest"]
 MISTRAL_VISION = ["mistral-small-latest"]
 
+# BEGIN AUTO MODELS (rewritten daily by scripts/sync_models.py, do not edit by hand)
+AUTO_TEXT_MODELS = [
+]
+AUTO_IMAGE_MODELS = [
+]
+# END AUTO MODELS
+
 MAX_TOKENS = {"zai": 8192, "nvidia": 8192, "mistral": 8192}
 
 
@@ -99,6 +106,8 @@ def install_extra_providers(g):
         + [("nvidia", m) for m in NVIDIA_VISION]
         + [("mistral", m) for m in MISTRAL_VISION]
     )
+    text_new += [m for m in AUTO_TEXT_MODELS if m not in text_new]
+    vision_new += [m for m in AUTO_IMAGE_MODELS if m not in vision_new]
     text_new = [m for m in text_new if m[0] in clients]
     vision_new = [m for m in vision_new if m[0] in clients]
 
