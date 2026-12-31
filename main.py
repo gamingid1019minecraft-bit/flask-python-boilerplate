@@ -689,7 +689,6 @@ from extra_providers import install_extra_providers; install_extra_providers(glo
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 30 * 1024 * 1024  # reject absurdly large request bodies
 
-from model_updater import install_model_updater; install_model_updater(globals())
 
 _cors_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",") if o.strip()]
 CORS(app, origins=_cors_origins if _cors_origins != ["*"] else "*", expose_headers=["X-Presentation-Id", "X-Document-Key", "X-Document-Cached"])
@@ -975,6 +974,9 @@ def get_db():
                 pass
     return _PGConn(psycopg2.connect(DATABASE_URL, sslmode="require", connect_timeout=10))
 
+
+# Install the model updater only after get_db is defined. The installer captures it immediately.
+from model_updater import install_model_updater; install_model_updater(globals())
 
 # Permanent presentation storage (existing Supabase Postgres database).
 class DocumentBusy(RuntimeError):
