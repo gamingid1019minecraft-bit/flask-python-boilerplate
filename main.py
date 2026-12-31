@@ -572,6 +572,8 @@ cloudflare_client = (
 # CF llama-3.1-8b-fast / qwen3-30b / qwq-32b / deepseek-r1-distill / nemotron-3-120b / melotts /
 # sdxl-lightning (all retire on Cloudflare 20 Nov 2026), CF kimi / glm-5.x / deepseek-v4 (paid-only),
 # lfm-2.5-2.6b:free (leaves OpenRouter 13 Nov 2026), gemini-2.5/3.1 preview TTS (retire 17 Nov 2026).
+# Dec 2026: also removed ernie-5.5-flash-preview, inkling-2-small, north-mini-code, dots-3-note-preview
+# and flint-v1.0 (no longer free on OpenRouter). model_updater.py re-checks the lists daily.
 # Not added on purpose: safety filters (llama-guard, prompt-guard, gpt-oss-safeguard), Clef/Clairic
 # decision models, EuroLLM (needs an access form), Lyria music (paid per song), embedding models.
 
@@ -583,11 +585,9 @@ IMAGE_MODELS = [
     ("google", "gemini-3.6-flash"),
     ("openrouter", "nvidia/nemotron-3.5-super-vl:free"),
     ("openrouter", "google/gemma-4-31b-it:free"),
-    ("openrouter", "thinkingmachines/inkling-2-small:free"),
     ("google", "gemini-3-flash-preview"),
     ("openrouter", "particle-ai/particle-1:free"),
     ("google", "gemma-4-31b-it"),
-    ("openrouter", "dots-studio/dots-3-note-preview:free"),
     ("openrouter", "google/gemma-4-26b-a4b-it:free"),
     ("openrouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
     ("google", "gemini-3.5-flash-lite"),
@@ -626,16 +626,14 @@ TEXT_MODELS = [
     ("groq", "qwen/qwen3.8-27b"),
     ("google", "gemini-3.6-flash"),
     ("openrouter", "nvidia/nemotron-3.5-super-vl:free"),
-    ("openrouter", "baidu/ernie-5.5-flash-preview:free"),
-    ("openrouter", "thinkingmachines/inkling-2-small:free"),
     ("openrouter", "google/gemma-4-31b-it:free"),
     ("google", "gemini-3-flash-preview"),
     ("openrouter", "particle-ai/particle-1:free"),
     ("google", "gemma-4-31b-it"),
     ("openrouter", "nvidia/nemotron-3.5-lightning:free"),
-    ("openrouter", "cohere/north-mini-code:free"),
-    ("openrouter", "dots-studio/dots-3-note-preview:free"),
-    ("openrouter", "recursive/flint-v1.0:free"),
+    ("openrouter", "recursive/flint-v1.1:free"),
+    ("openrouter", "z-ai/glm-5.3:free"),
+    ("openrouter", "prime-intellect/intellect-4:free"),
     ("openrouter", "google/gemma-4-26b-a4b-it:free"),
     ("openrouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"),
     ("together", "Prism-ML/Ternary-Bonsai-27B"),
@@ -5828,6 +5826,7 @@ def v1_chat():
         return jsonify({"reply": canned, "session_id": session_id})
 
     reply = None
+    apply_saved_models()
     for provider, model in MC_MODELS:
         remaining = MC_DEADLINE_SECONDS - (time.monotonic() - started)
         if remaining < 2:
