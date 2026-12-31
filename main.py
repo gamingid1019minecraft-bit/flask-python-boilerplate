@@ -691,6 +691,8 @@ from extra_providers import install_extra_providers; install_extra_providers(glo
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 30 * 1024 * 1024  # reject absurdly large request bodies
 
+from model_updater import install_model_updater; install_model_updater(globals())
+
 _cors_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",") if o.strip()]
 CORS(app, origins=_cors_origins if _cors_origins != ["*"] else "*", expose_headers=["X-Presentation-Id", "X-Document-Key", "X-Document-Cached"])
 register_tts(app)  # GET /tts/voices (Edge studio voices); POST /tts handles Edge voices below
@@ -5296,6 +5298,8 @@ def chat():
     else:
         messages.append({"role": "user", "content": user_text})
 
+    MODELS = IMAGE_MODELS if images else TEXT_MODELS
+    apply_saved_models()
     MODELS = IMAGE_MODELS if images else TEXT_MODELS
     input_chars = sum(len(m["content"]) if isinstance(m["content"], str) else 2000 for m in messages)
     if input_chars > BIG_INPUT_CHARS:
