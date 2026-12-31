@@ -4,5 +4,11 @@
     "main.py": {
       "maxDuration": 300
     }
-  }
+  },
+  "crons": [
+    {
+      "path": "/cron/update-models",
+      "schedule": "0 5 * * *"
+    }
+  ]
 }
