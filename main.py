@@ -593,7 +593,6 @@ IMAGE_MODELS = [
     ("google", "gemini-3.5-flash-lite"),
     ("google", "gemini-3.1-flash-lite"),
     ("google", "gemma-4-26b-a4b-it"),
-    ("google", "gemini-2.5-flash-lite"),
     ("openrouter", "openrouter/free"),
     ("cloudflare", "@cf/qwen/qwen3.8-27b"),
     ("cloudflare", "@cf/google/gemma-4-26b-a4b-it"),
@@ -640,7 +639,6 @@ TEXT_MODELS = [
     ("google", "gemini-3.5-flash-lite"),
     ("google", "gemini-3.1-flash-lite"),
     ("google", "gemma-4-26b-a4b-it"),
-    ("google", "gemini-2.5-flash-lite"),
     ("openrouter", "openrouter/free"),
     ("openrouter", "liquid/lfm-3-1.7b:free"),
 ] + [("cloudflare", m) for m in CF_TEXT_MODELS]
@@ -712,18 +710,19 @@ def _test_one_text_model(provider, model):
         params = {}
         if provider == "groq" and model.startswith("openai/gpt-oss"):
             params["reasoning_effort"] = "low"
-        response = provider_client.chat.completions.create(
+        response = provider_client.with_options(max_retries=0).chat.completions.create(
             model=model,
             messages=[{"role": "user", "content": "Reply with the single word OK."}],
-            max_tokens=8,
+            max_tokens=1024,  # reasoning models spend tokens thinking before they answer
             temperature=0,
-            timeout=10,
+            timeout=25,
             **params,
         )
         answer = (response.choices[0].message.content or "").strip()
         if answer:
             return model_label, "WORKING", "test response received"
-        return model_label, "FAILED", "API returned an empty response"
+        reason = response.choices[0].finish_reason
+        return model_label, "FAILED", f"API returned an empty response (finish_reason={reason})"
     except Exception as exc:
         detail = str(exc).replace(chr(10), " ").replace(chr(13), " ")[:240]
         return model_label, "FAILED", detail or type(exc).__name__
@@ -733,7 +732,7 @@ def _run_deployment_model_self_test():
     models = list(dict.fromkeys(TEXT_MODELS))
     print(f"[MODEL SELF-TEST] Starting checks for {len(models)} text models.", flush=True)
     results = []
-    with ThreadPoolExecutor(max_workers=4) as executor:
+    with ThreadPoolExecutor(max_workers=8) as executor:
         future_to_model = {executor.submit(_test_one_text_model, provider, model): (provider, model)
                            for provider, model in models}
         for future in as_completed(future_to_model):
