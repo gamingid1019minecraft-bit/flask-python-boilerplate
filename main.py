@@ -685,6 +685,7 @@ def get_client_for_provider(provider):
 AUTO_TEXT_MODELS = [
     ("cloudflare", "@cf/mistral/mistral-7b-instruct-v0.2-lora"),
     ("google", "gemini-3.1-flash-lite-preview"),
+    ("google", "gemini-3.5-flash"),
     ("google", "gemini-flash-lite-latest"),
     ("groq", "allam-2-7b"),
 ]
