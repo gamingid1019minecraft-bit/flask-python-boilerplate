@@ -696,6 +696,82 @@ TEXT_MODELS += [m for m in AUTO_TEXT_MODELS if m not in TEXT_MODELS]
 IMAGE_MODELS += [m for m in AUTO_IMAGE_MODELS if m not in IMAGE_MODELS]
 
 from extra_providers import install_extra_providers; install_extra_providers(globals())
+
+# ==========================
+# Deployment model self-test
+# ==========================
+# Runs once per Python process after its first request. Vercel may start more than
+# one serverless instance for a deployment, so each fresh instance can emit its own
+# report. Tests use tiny prompts and are diagnostic only; they do not affect routing.
+_MODEL_SELF_TEST_LOCK = threading.Lock()
+_MODEL_SELF_TEST_STARTED = False
+
+
+def _test_one_text_model(provider, model):
+    model_label = f"{provider}/{model}"
+    provider_client = get_client_for_provider(provider)
+    if provider_client is None:
+        return model_label, "SKIPPED", "provider API key/client is not configured"
+    try:
+        params = {}
+        if provider == "groq" and model.startswith("openai/gpt-oss"):
+            params["reasoning_effort"] = "low"
+        response = provider_client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "Reply with the single word OK."}],
+            max_tokens=8,
+            temperature=0,
+            timeout=12,
+            **params,
+        )
+        answer = (response.choices[0].message.content or "").strip()
+        if answer:
+            return model_label, "WORKING", "test response received"
+        return model_label, "FAILED", "API returned an empty response"
+    except Exception as exc:
+        # Keep logs useful without printing credentials or full request data.
+        detail = re.sub(r"[
+]+", " ", str(exc))[:240]
+        return model_label, "FAILED", detail or type(exc).__name__
+
+
+def _run_deployment_model_self_test():
+    models = list(dict.fromkeys(TEXT_MODELS))
+    print(f"🧪 [MODEL SELF-TEST] Starting checks for {len(models)} text models.", flush=True)
+    results = []
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [executor.submit(_test_one_text_model, provider, model) for provider, model in models]
+        for future in futures:
+            try:
+                results.append(future.result(timeout=18))
+            except Exception as exc:
+                results.append(("unknown model", "FAILED", str(exc)[:200]))
+    for label, status, detail in results:
+        icon = "✅" if status == "WORKING" else ("⏭️" if status == "SKIPPED" else "❌")
+        print(f"{icon} [MODEL SELF-TEST] {status}: {label} — {detail}", flush=True)
+    working = sum(1 for _, status, _ in results if status == "WORKING")
+    failed = sum(1 for _, status, _ in results if status == "FAILED")
+    skipped = sum(1 for _, status, _ in results if status == "SKIPPED")
+    print(
+        f"📊 [MODEL SELF-TEST] Finished: {working} working, {failed} failed, "
+        f"{skipped} skipped, {len(results)} total.",
+        flush=True,
+    )
+
+
+def _start_deployment_model_self_test():
+    global _MODEL_SELF_TEST_STARTED
+    with _MODEL_SELF_TEST_LOCK:
+        if _MODEL_SELF_TEST_STARTED:
+            return
+        _MODEL_SELF_TEST_STARTED = True
+    threading.Thread(
+        target=_run_deployment_model_self_test,
+        name="ilmcore-model-self-test",
+        daemon=True,
+    ).start()
+
+
 # ==========================
 # Flask
 # ==========================
