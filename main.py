@@ -777,6 +777,13 @@ def _start_deployment_model_self_test():
 # ==========================
 
 app = Flask(__name__)
+
+
+@app.before_request
+def _maybe_start_deployment_model_self_test():
+    # Vercel's Python function starts lazily; kick off diagnostics on the first request.
+    _start_deployment_model_self_test()
+
 app.config["MAX_CONTENT_LENGTH"] = 30 * 1024 * 1024  # reject absurdly large request bodies
 
 
