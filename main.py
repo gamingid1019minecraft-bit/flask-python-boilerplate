@@ -730,8 +730,7 @@ def _test_one_text_model(provider, model):
         return model_label, "FAILED", "API returned an empty response"
     except Exception as exc:
         # Keep logs useful without printing credentials or full request data.
-        detail = re.sub(r"[
-]+", " ", str(exc))[:240]
+        detail = str(exc).replace(chr(10), " ").replace(chr(13), " ")[:240]
         return model_label, "FAILED", detail or type(exc).__name__
 
 
