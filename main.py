@@ -9,7 +9,7 @@ import queue
 import difflib
 import urllib.parse
 import requests as http_requests
-from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait as futures_wait
 import socket
 import ipaddress
 from html.parser import HTMLParser
@@ -698,13 +698,9 @@ IMAGE_MODELS += [m for m in AUTO_IMAGE_MODELS if m not in IMAGE_MODELS]
 from extra_providers import install_extra_providers; install_extra_providers(globals())
 
 # ==========================
-# Deployment model self-test
+# Protected model self-test
 # ==========================
-# Runs once per Python process after its first request. Vercel may start more than
-# one serverless instance for a deployment, so each fresh instance can emit its own
-# report. Tests use tiny prompts and are diagnostic only; they do not affect routing.
-_MODEL_SELF_TEST_LOCK = threading.Lock()
-_MODEL_SELF_TEST_STARTED = False
+_MODEL_SELF_TEST_SECRET = os.getenv("MODEL_SELF_TEST_SECRET", "").strip()
 
 
 def _test_one_text_model(provider, model):
@@ -721,7 +717,7 @@ def _test_one_text_model(provider, model):
             messages=[{"role": "user", "content": "Reply with the single word OK."}],
             max_tokens=8,
             temperature=0,
-            timeout=12,
+            timeout=10,
             **params,
         )
         answer = (response.choices[0].message.content or "").strip()
@@ -729,48 +725,33 @@ def _test_one_text_model(provider, model):
             return model_label, "WORKING", "test response received"
         return model_label, "FAILED", "API returned an empty response"
     except Exception as exc:
-        # Keep logs useful without printing credentials or full request data.
         detail = str(exc).replace(chr(10), " ").replace(chr(13), " ")[:240]
         return model_label, "FAILED", detail or type(exc).__name__
 
 
 def _run_deployment_model_self_test():
     models = list(dict.fromkeys(TEXT_MODELS))
-    print(f"🧪 [MODEL SELF-TEST] Starting checks for {len(models)} text models.", flush=True)
+    print(f"[MODEL SELF-TEST] Starting checks for {len(models)} text models.", flush=True)
     results = []
     with ThreadPoolExecutor(max_workers=4) as executor:
-        futures = [executor.submit(_test_one_text_model, provider, model) for provider, model in models]
-        for future in futures:
+        future_to_model = {executor.submit(_test_one_text_model, provider, model): (provider, model)
+                           for provider, model in models}
+        for future in as_completed(future_to_model):
+            provider, model = future_to_model[future]
             try:
-                results.append(future.result(timeout=18))
+                label, status, detail = future.result()
             except Exception as exc:
-                results.append(("unknown model", "FAILED", str(exc)[:200]))
-    for label, status, detail in results:
-        icon = "✅" if status == "WORKING" else ("⏭️" if status == "SKIPPED" else "❌")
-        print(f"{icon} [MODEL SELF-TEST] {status}: {label} — {detail}", flush=True)
+                label, status, detail = f"{provider}/{model}", "FAILED", str(exc)[:200]
+            results.append((label, status, detail))
+            icon = "OK" if status == "WORKING" else ("SKIP" if status == "SKIPPED" else "FAIL")
+            print(f"[MODEL SELF-TEST] {icon}: {label} - {detail}", flush=True)
     working = sum(1 for _, status, _ in results if status == "WORKING")
     failed = sum(1 for _, status, _ in results if status == "FAILED")
     skipped = sum(1 for _, status, _ in results if status == "SKIPPED")
-    print(
-        f"📊 [MODEL SELF-TEST] Finished: {working} working, {failed} failed, "
-        f"{skipped} skipped, {len(results)} total.",
-        flush=True,
-    )
-
-
-def _start_deployment_model_self_test():
-    global _MODEL_SELF_TEST_STARTED
-    with _MODEL_SELF_TEST_LOCK:
-        if _MODEL_SELF_TEST_STARTED:
-            return
-        _MODEL_SELF_TEST_STARTED = True
-    threading.Thread(
-        target=_run_deployment_model_self_test,
-        name="ilmcore-model-self-test",
-        daemon=True,
-    ).start()
-
-
+    summary = {"working": working, "failed": failed, "skipped": skipped, "total": len(results)}
+    print(f"[MODEL SELF-TEST] Finished: {working} working, {failed} failed, {skipped} skipped, {len(results)} total.", flush=True)
+    return {"summary": summary, "results": [{"model": label, "status": status, "detail": detail}
+                                               for label, status, detail in results]}
 # ==========================
 # Flask
 # ==========================
@@ -778,10 +759,17 @@ def _start_deployment_model_self_test():
 app = Flask(__name__)
 
 
-@app.before_request
-def _maybe_start_deployment_model_self_test():
-    # Vercel's Python function starts lazily; kick off diagnostics on the first request.
-    _start_deployment_model_self_test()
+@app.post("/admin/model-self-test")
+def admin_model_self_test():
+    configured_secret = os.getenv("MODEL_SELF_TEST_SECRET", "").strip()
+    supplied_secret = request.headers.get("X-Model-Test-Secret", "").strip()
+    if not configured_secret:
+        return jsonify({"error": "Model self-test is disabled. Set MODEL_SELF_TEST_SECRET in Vercel."}), 503
+    if not supplied_secret or not hmac.compare_digest(supplied_secret, configured_secret):
+        return jsonify({"error": "Unauthorized."}), 401
+    report = _run_deployment_model_self_test()
+    return jsonify(report), 200
+
 
 app.config["MAX_CONTENT_LENGTH"] = 30 * 1024 * 1024  # reject absurdly large request bodies
 
