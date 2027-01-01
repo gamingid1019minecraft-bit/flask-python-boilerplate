@@ -54,8 +54,14 @@ NVIDIA_TEXT = [
     "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
     "poolside/laguna-xs-2.1",
+    "minimaxai/minimax-m3.1-flash",
+    "moonshotai/kimi-k3.1-pro",
+    "stepfun-ai/step-5-preview",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "nvidia/nemotron-3.5-bolt-e4b",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
 ]
-NVIDIA_VISION = ["google/gemma-4-31b-it", "z-ai/glm-5.3-flash"]
+NVIDIA_VISION = ["google/gemma-4-31b-it", "z-ai/glm-5.3-flash", "nvidia/nemotron-3.5-super-vl-120b-a12b"]
 
 # Mistral free "Experiment" plan (needs phone verification + opting in to data training).
 MISTRAL_TEXT = ["mistral-large-latest", "mistral-medium-latest", "mistral-small-latest"]

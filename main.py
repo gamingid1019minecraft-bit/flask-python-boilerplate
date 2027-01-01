@@ -579,6 +579,7 @@ cloudflare_client = (
 
 # Vision (image understanding) chain — every model here accepts image input
 IMAGE_MODELS = [
+    ("google", "gemini-helium"),
     ("google", "gemini-4-hydrogen"),
     ("google", "gemini-3.8-flash"),
     ("groq", "qwen/qwen3.8-27b"),
@@ -598,6 +599,7 @@ IMAGE_MODELS = [
     ("cloudflare", "@cf/google/gemma-4-26b-a4b-it"),
     ("cloudflare", "@cf/meta/llama-4-scout-17b-16e-instruct"),
     ("cloudflare", "@cf/swiss-ai/apertus-v1.5-8b"),
+    ("cloudflare", "@cf/meta/llama-3.2-11b-vision-instruct"),
 ]
 
 CF_TEXT_MODELS = [
@@ -614,11 +616,13 @@ CF_TEXT_MODELS = [
     "@cf/daily-co/phonellm-mini-alpha-2",
     "@cf/ibm-granite/granite-4.0-h-micro",
     "@cf/swiss-ai/apertus-v1.5-8b",
+    "@cf/meta/llama-3.2-11b-vision-instruct",
 ]
 
 TEXT_MODELS = [
     ("groq", "openai/gpt-oss-120b"),   # Groq is by far the fastest to the first word, so it goes first
     ("groq", "openai/gpt-oss-20b"),
+    ("google", "gemini-helium"),
     ("google", "gemini-4-hydrogen"),
     ("google", "gemini-3.8-flash"),
     ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
